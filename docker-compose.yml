@@ -1,0 +1,11 @@
+services:
+  fb-lead-bot:
+    build: .
+    container_name: fb-lead-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./pricing_rules.txt:/app/pricing_rules.txt:ro
+    shm_size: "1gb"
