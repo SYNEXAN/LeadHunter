@@ -4,22 +4,74 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FB Lead Bot — Bảng điều khiển</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fb_lead_bot_theme");
+        var theme = saved === "light" || saved === "dark"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
       --bg: #0b0f17;
       --panel: #131a26;
       --panel-2: #192233;
+      --surface-input: #06090f;
+      --btn-ghost-hover: #222e44;
       --border: #253147;
       --text: #e6edf7;
       --muted: #8fa1bd;
       --accent: #3b82f6;
       --accent-hover: #2563eb;
+      --link: #60a5fa;
       --green: #10b981;
       --red: #ef4444;
       --yellow: #f59e0b;
+      --log-err: #fca5a5;
+      --log-lead: #6ee7b7;
+      --log-sys: #93c5fd;
+      --pill-lead-bg: rgba(16, 185, 129, 0.16);
+      --pill-lead-text: #6ee7b7;
+      --pill-skip-bg: rgba(143, 161, 189, 0.15);
+      --shadow-toast: 0 10px 30px rgba(0, 0, 0, 0.45);
+      --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.65);
+      --modal-backdrop: rgba(0, 0, 0, 0.85);
       --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
     }
+    [data-theme="light"] {
+      --bg: #f4f6fa;
+      --panel: #ffffff;
+      --panel-2: #eef2f7;
+      --surface-input: #f8fafc;
+      --btn-ghost-hover: #e2e8f0;
+      --border: #d7e0ec;
+      --text: #0f172a;
+      --muted: #52627a;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --link: #2563eb;
+      --green: #10b981;
+      --red: #dc2626;
+      --yellow: #d97706;
+      --log-err: #b91c1c;
+      --log-lead: #047857;
+      --log-sys: #1d4ed8;
+      --pill-lead-bg: rgba(16, 185, 129, 0.14);
+      --pill-lead-text: #047857;
+      --pill-skip-bg: rgba(100, 116, 139, 0.14);
+      --shadow-toast: 0 10px 25px rgba(15, 23, 42, 0.12);
+      --shadow-modal: 0 24px 60px rgba(15, 23, 42, 0.2);
+      --modal-backdrop: rgba(15, 23, 42, 0.55);
+    }
     * { box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      overflow-x: hidden;
+    }
     body {
       margin: 0;
       font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -28,9 +80,10 @@
       line-height: 1.5;
     }
     .container {
-      max-width: 1280px;
+      width: 100%;
+      max-width: 100%;
       margin: 0 auto;
-      padding: 20px;
+      padding: 16px 20px;
     }
     header {
       display: flex;
@@ -87,7 +140,7 @@
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
-      transition: background 0.15s ease, opacity 0.15s ease;
+      transition: background 0.15s ease, opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease;
     }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-start { background: var(--green); color: #042217; }
@@ -101,7 +154,7 @@
       color: var(--text);
       border: 1px solid var(--border);
     }
-    .btn-ghost:hover:not(:disabled) { background: #222e44; }
+    .btn-ghost:hover:not(:disabled) { background: var(--btn-ghost-hover); }
 
     .stats {
       display: grid;
@@ -145,6 +198,7 @@
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 16px;
+      min-width: 0;
     }
     .card-header {
       display: flex;
@@ -158,7 +212,7 @@
     .muted { color: var(--muted); font-size: 13px; }
 
     .log-box {
-      background: #06090f;
+      background: var(--surface-input);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 12px;
@@ -170,14 +224,14 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .log-line.err { color: #fca5a5; }
-    .log-line.lead { color: #6ee7b7; font-weight: 600; }
-    .log-line.sys { color: #93c5fd; }
+    .log-line.err { color: var(--log-err); }
+    .log-line.lead { color: var(--log-lead); font-weight: 600; }
+    .log-line.sys { color: var(--log-sys); }
 
     textarea.rule-editor {
       width: 100%;
       min-height: 440px;
-      background: #06090f;
+      background: var(--surface-input);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -200,14 +254,15 @@
       color: var(--muted);
       margin-bottom: 6px;
     }
-    .field input, .field select {
+    .field input, .field select, .field textarea {
       width: 100%;
-      background: #06090f;
+      background: var(--surface-input);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 9px 11px;
       font-size: 13.5px;
+      font-family: inherit;
     }
 
     table {
@@ -229,9 +284,9 @@
       font-size: 11.5px;
       font-weight: 600;
     }
-    .pill.lead { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
-    .pill.skip { background: rgba(143, 161, 189, 0.15); color: var(--muted); }
-    a { color: #60a5fa; text-decoration: none; }
+    .pill.lead { background: var(--pill-lead-bg); color: var(--pill-lead-text); }
+    .pill.skip { background: var(--pill-skip-bg); color: var(--muted); }
+    a { color: var(--link); text-decoration: none; }
     a:hover { text-decoration: underline; }
 
     .toast {
@@ -244,7 +299,7 @@
       padding: 12px 16px;
       border-radius: 10px;
       font-size: 13.5px;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      box-shadow: var(--shadow-toast);
       display: none;
       z-index: 100;
     }
@@ -253,11 +308,14 @@
       grid-template-columns: 1.15fr 1fr;
       gap: 14px;
     }
+    .split-grid > * {
+      min-width: 0;
+    }
     @media (max-width: 980px) {
       .split-grid { grid-template-columns: 1fr; }
     }
     .screen-frame {
-      background: #06090f;
+      background: var(--surface-input);
       border: 1px solid var(--border);
       border-radius: 8px;
       height: 480px;
@@ -283,7 +341,7 @@
     .modal-overlay {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.85);
+      background: var(--modal-backdrop);
       display: none;
       align-items: center;
       justify-content: center;
@@ -297,6 +355,18 @@
       border-radius: 10px;
       border: 1px solid var(--border);
     }
+    .campaign-modal-box {
+      width: 100%;
+      max-width: 780px;
+      max-height: 92vh;
+      overflow-y: auto;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      cursor: default;
+      box-shadow: var(--shadow-modal);
+    }
   </style>
 </head>
 <body>
@@ -307,6 +377,7 @@
         <p>Quản lý tiến trình quét group, theo dõi log live &amp; chỉnh rule AI báo giá</p>
       </div>
       <div class="controls">
+        <button id="btn-theme" class="btn-ghost" type="button" onclick="toggleTheme()" title="Chuyển chế độ sáng/tối">☀️ Sáng</button>
         <span id="status-badge" class="badge stopped">
           <span class="dot"></span>
           <span id="status-text">Đã dừng</span>
@@ -340,6 +411,7 @@
       <button class="tab-btn" onclick="switchTab('rules', this)">Chỉnh Rule AI (pricing_rules.txt)</button>
       <button class="tab-btn" onclick="switchTab('settings', this)">Cài đặt Tool (.env)</button>
       <button class="tab-btn" onclick="switchTab('leads', this)">Bài viết &amp; Lead đã quét</button>
+      <button class="tab-btn" onclick="switchTab('publish', this)">Tự động Đăng bài</button>
     </div>
 
     <section id="tab-logs" class="tab-panel active">
@@ -499,6 +571,159 @@
         </div>
       </div>
     </section>
+
+    <section id="tab-publish" class="tab-panel">
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Chiến dịch Đăng bài</h2>
+              <span class="muted">Tạo &amp; lưu chiến dịch (Từ khóa, Chủ đề, Mục đích) để tái sử dụng nhiều lần như Google Ads</span>
+            </div>
+            <div class="controls">
+              <button class="btn-ghost" type="button" onclick="fetchPublish()">Làm mới</button>
+              <button class="btn-primary" type="button" onclick="openCampaignModal()">+ Tạo chiến dịch</button>
+            </div>
+          </div>
+
+          <div class="table-wrap" style="max-height:540px;overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Chiến dịch</th>
+                  <th>Từ khóa &amp; Đích</th>
+                  <th>Chủ đề / Mục đích</th>
+                  <th>Đã chạy</th>
+                  <th>Hành động</th>
+                </tr>
+              </thead>
+              <tbody id="campaigns-tbody">
+                <tr><td colspan="5" class="muted">Đang tải chiến dịch...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Hàng đợi &amp; Lịch sử đăng bài</h2>
+              <span class="muted">Nếu bot đang chạy, hàng đợi sẽ tự động được xử lý</span>
+            </div>
+            <button class="btn-ghost" type="button" onclick="fetchPublish()">Làm mới</button>
+          </div>
+          <div class="table-wrap" style="max-height:540px;overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Trạng thái</th>
+                  <th>Đích đăng</th>
+                  <th>Nội dung</th>
+                  <th>Thời gian</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="publish-tbody">
+                <tr><td colspan="5" class="muted">Đang tải...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="campaign-modal" class="modal-overlay" onclick="if(event.target===this) closeCampaignModal()">
+    <div class="campaign-modal-box">
+      <div class="card-header" style="margin-bottom:14px;">
+        <div>
+          <h2 id="camp-modal-title">Tạo chiến dịch đăng bài mới</h2>
+          <span class="muted">Chỉ cần nhập gợi ý — AI tự viết bài, tạo ảnh &amp; tìm group khi chạy chiến dịch</span>
+        </div>
+        <div class="controls">
+          <button class="btn-ghost" type="button" onclick="fillRealEstateSample()">Điền gợi ý mẫu</button>
+          <button class="btn-ghost" type="button" onclick="closeCampaignModal()">Đóng</button>
+        </div>
+      </div>
+
+      <input type="hidden" id="camp-id" value="" />
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="field">
+          <label for="camp-name">Tên chiến dịch</label>
+          <input type="text" id="camp-name" placeholder="vd: Chiến dịch Web BĐS - Nhóm môi giới" />
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;">
+          <label style="display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">
+            <input type="checkbox" id="pub-profile" checked />
+            Đăng lên Trang cá nhân (facebook.com/me)
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">
+            <input type="checkbox" id="pub-auto-image" checked />
+            Tự động tạo ảnh minh họa đi kèm
+          </label>
+        </div>
+
+        <div class="form-grid" style="grid-template-columns: 2fr 1fr;">
+          <div class="field">
+            <label for="pub-keywords">Từ khóa tìm kiếm Group (cách nhau dấu phẩy hoặc xuống dòng)</label>
+            <textarea id="pub-keywords" rows="2" placeholder="vd: thiết kế website, làm app mobile, đồ án CNTT"></textarea>
+          </div>
+          <div class="field">
+            <label for="pub-max-groups">Số group tối đa / từ khóa</label>
+            <input type="number" id="pub-max-groups" min="1" max="25" value="5" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="pub-topic">Chủ đề bài viết</label>
+          <input type="text" id="pub-topic" placeholder="vd: Dịch vụ thiết kế website bán hàng, landing page chuẩn SEO cho shop &amp; doanh nghiệp" />
+        </div>
+
+        <div class="field">
+          <label for="pub-purpose">Mục đích bài viết</label>
+          <textarea id="pub-purpose" rows="2" placeholder="vd: Giới thiệu giải pháp làm web nhanh gọn, tặng mẫu demo miễn phí và thu hút khách nhắn tin tư vấn"></textarea>
+        </div>
+
+        <div class="controls">
+          <button class="btn-ghost" type="button" id="btn-gen-preview" onclick="generatePublishPreview()">AI Tạo nội dung &amp; Ảnh xem trước</button>
+          <button class="btn-ghost" type="button" id="btn-save-camp" onclick="saveCampaign(false)">Lưu chiến dịch</button>
+          <button class="btn-primary" type="button" id="btn-save-run-camp" onclick="saveCampaign(true)">Lưu &amp; Chạy ngay</button>
+        </div>
+
+        <div id="pub-preview-box" style="display:none;border-top:1px solid var(--border);padding-top:12px;margin-top:4px;flex-direction:column;gap:10px;">
+          <div class="field">
+            <label for="pub-content">Nội dung bài viết mẫu (tùy chọn — để trống để AI tự viết mới mỗi lần chạy)</label>
+            <textarea id="pub-content" rows="5" placeholder="Để trống nếu muốn AI tự sinh bài mới mỗi lần chạy chiến dịch..."></textarea>
+          </div>
+          <div id="pub-image-preview-wrap" style="display:none;">
+            <span class="muted" style="display:block;margin-bottom:6px;font-weight:600;">Ảnh minh họa AI tạo kèm:</span>
+            <img id="pub-image-preview" alt="Ảnh minh họa bài viết" style="max-width:100%;max-height:240px;border-radius:10px;border:1px solid var(--border);object-fit:contain;" />
+          </div>
+        </div>
+
+        <details style="margin-top:4px;">
+          <summary class="muted" style="cursor:pointer;font-weight:600;">Tùy chọn nâng cao (nếu muốn nhập tay URL Group / đường dẫn ảnh)</summary>
+          <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+            <div class="field">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <label for="pub-groups" style="margin:0;">Danh sách URL Group cụ thể (tùy chọn)</label>
+                <button class="btn-ghost" type="button" onclick="loadKnownGroups()" style="padding:4px 10px;font-size:12px;">Nạp group đã quét</button>
+              </div>
+              <textarea id="pub-groups" rows="3" placeholder="https://www.facebook.com/groups/..."></textarea>
+            </div>
+            <div class="field">
+              <label for="pub-images">Đường dẫn ảnh trên máy (tùy chọn, mỗi dòng 1 đường dẫn)</label>
+              <textarea id="pub-images" rows="2" placeholder="/home/luan/Pictures/demo1.png"></textarea>
+            </div>
+            <div class="controls">
+              <button class="btn-ghost" type="button" id="btn-queue-pub" onclick="submitPublish(false)">Thêm nhanh vào hàng đợi (không lưu)</button>
+              <button class="btn-ghost" type="button" id="btn-run-pub" onclick="submitPublish(true)">Đăng ngay 1 lần (không lưu)</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast"></div>
@@ -521,6 +746,7 @@
       document.getElementById("tab-" + name).classList.add("active");
       btn.classList.add("active");
       if (name === "leads") fetchLeads();
+      if (name === "publish") fetchPublish();
     }
 
     function formatUptime(sec) {
@@ -747,18 +973,395 @@
       document.getElementById("zoom-modal").style.display = "flex";
     }
 
+    let cachedKnownGroups = [];
+    let cachedCampaigns = [];
+    let generatedImagePath = "";
+
+    function openCampaignModal(campaignId = null) {
+      const modal = document.getElementById("campaign-modal");
+      const titleEl = document.getElementById("camp-modal-title");
+      document.getElementById("pub-preview-box").style.display = "none";
+      document.getElementById("pub-image-preview-wrap").style.display = "none";
+      generatedImagePath = "";
+
+      if (campaignId) {
+        const c = cachedCampaigns.find(x => x.id === campaignId);
+        if (c) {
+          titleEl.textContent = "Chỉnh sửa chiến dịch";
+          document.getElementById("camp-id").value = c.id;
+          document.getElementById("camp-name").value = c.name || "";
+          document.getElementById("pub-profile").checked = !!c.post_to_profile;
+          document.getElementById("pub-auto-image").checked = !!c.auto_generate_image;
+          document.getElementById("pub-keywords").value = c.group_keywords || "";
+          document.getElementById("pub-max-groups").value = c.max_groups_per_keyword || 5;
+          document.getElementById("pub-topic").value = c.topic || "";
+          document.getElementById("pub-purpose").value = c.purpose || "";
+          document.getElementById("pub-content").value = c.default_content || "";
+          if (c.default_content) {
+            document.getElementById("pub-preview-box").style.display = "flex";
+          }
+          modal.style.display = "flex";
+          return;
+        }
+      }
+
+      titleEl.textContent = "Tạo chiến dịch đăng bài mới";
+      document.getElementById("camp-id").value = "";
+      document.getElementById("camp-name").value = "";
+      document.getElementById("pub-profile").checked = true;
+      document.getElementById("pub-auto-image").checked = true;
+      document.getElementById("pub-keywords").value = "";
+      document.getElementById("pub-max-groups").value = 5;
+      document.getElementById("pub-topic").value = "";
+      document.getElementById("pub-purpose").value = "";
+      document.getElementById("pub-content").value = "";
+      document.getElementById("pub-groups").value = "";
+      document.getElementById("pub-images").value = "";
+      modal.style.display = "flex";
+    }
+
+    function closeCampaignModal() {
+      document.getElementById("campaign-modal").style.display = "none";
+    }
+
+    function fillRealEstateSample() {
+      if (!document.getElementById("camp-name").value.trim()) {
+        document.getElementById("camp-name").value = "Chiến dịch Web BĐS";
+      }
+      document.getElementById("pub-keywords").value = "thiết kế website\nbất động sản\nchuyển đổi số doanh nghiệp";
+      document.getElementById("pub-topic").value = "Dịch vụ thiết kế website bất động sản, landing page dự án chuẩn SEO";
+      document.getElementById("pub-purpose").value = "Giới thiệu giải pháp làm web nhanh cho môi giới & sàn BĐS, tặng xem mẫu demo thực tế và thu hút khách nhắn tin tư vấn";
+      showToast("Đã điền gợi ý mẫu! Bấm 'Lưu chiến dịch' hoặc 'Lưu & Chạy ngay'.");
+    }
+
+    async function saveCampaign(runNow) {
+      const idVal = parseInt(document.getElementById("camp-id").value || "0", 10) || 0;
+      const name = document.getElementById("camp-name").value.trim();
+      const post_to_profile = document.getElementById("pub-profile").checked;
+      const auto_generate_image = document.getElementById("pub-auto-image").checked;
+      const group_keywords = document.getElementById("pub-keywords").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+      const max_groups_per_keyword = parseInt(document.getElementById("pub-max-groups").value || "5", 10) || 5;
+      const topic = document.getElementById("pub-topic").value.trim();
+      const purpose = document.getElementById("pub-purpose").value.trim();
+      const default_content = document.getElementById("pub-content").value.trim();
+      let default_image_paths = document.getElementById("pub-images").value.split(/\n+/).map(s => s.trim()).filter(Boolean);
+      if (!default_image_paths.length && generatedImagePath) {
+        default_image_paths = [generatedImagePath];
+      }
+
+      const btnSave = document.getElementById("btn-save-camp");
+      const btnSaveRun = document.getElementById("btn-save-run-camp");
+      btnSave.disabled = true;
+      btnSaveRun.disabled = true;
+      try {
+        const res = await fetch("/api/publish/campaigns", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: idVal || undefined,
+            name,
+            post_to_profile,
+            auto_generate_image,
+            group_keywords,
+            max_groups_per_keyword,
+            topic,
+            purpose,
+            default_content,
+            default_image_paths,
+          }),
+        });
+        const data = await res.json();
+        showToast(data.message || (data.ok ? "Đã lưu chiến dịch!" : "Có lỗi xảy ra"));
+        if (!data.ok) return;
+
+        if (runNow && data.campaign && data.campaign.id) {
+          await runCampaign(data.campaign.id, true);
+        } else {
+          await fetchPublish();
+        }
+        closeCampaignModal();
+      } catch (_) {
+        showToast("Lỗi kết nối khi lưu chiến dịch.");
+      } finally {
+        btnSave.disabled = false;
+        btnSaveRun.disabled = false;
+      }
+    }
+
+    async function runCampaign(campaignId, runNow) {
+      showToast(runNow ? "Đang chạy chiến dịch (AI đang tạo bài & ảnh)..." : "Đang xếp chiến dịch vào hàng đợi...");
+      try {
+        const res = await fetch("/api/publish/campaigns/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: campaignId, run_now: runNow }),
+        });
+        const data = await res.json();
+        showToast(data.message || (data.ok ? "Đã kích hoạt chiến dịch!" : "Có lỗi xảy ra"));
+        if (data.ok) fetchPublish();
+      } catch (_) {
+        showToast("Lỗi kết nối khi chạy chiến dịch.");
+      }
+    }
+
+    async function deleteCampaign(campaignId) {
+      const res = await fetch("/api/publish/campaigns/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: campaignId }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        showToast("Đã xóa chiến dịch.");
+        fetchPublish();
+      }
+    }
+
+    function _setPublishPreview(content, imageUrl, imagePath) {
+      const box = document.getElementById("pub-preview-box");
+      if (content) {
+        document.getElementById("pub-content").value = content;
+        box.style.display = "flex";
+      }
+      const imgWrap = document.getElementById("pub-image-preview-wrap");
+      const imgEl = document.getElementById("pub-image-preview");
+      if (imageUrl) {
+        imgEl.src = imageUrl + "&t=" + Date.now();
+        imgWrap.style.display = "block";
+        box.style.display = "flex";
+      } else {
+        imgWrap.style.display = "none";
+      }
+      if (imagePath !== undefined) {
+        generatedImagePath = imagePath || "";
+      }
+    }
+
+    async function generatePublishPreview() {
+      const topic = document.getElementById("pub-topic").value.trim();
+      const purpose = document.getElementById("pub-purpose").value.trim();
+      const group_keywords = document.getElementById("pub-keywords").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+      const generate_image = document.getElementById("pub-auto-image").checked;
+
+      if (!topic && !purpose) {
+        showToast("Vui lòng nhập Chủ đề hoặc Mục đích bài viết trước.");
+        return;
+      }
+
+      const btn = document.getElementById("btn-gen-preview");
+      btn.disabled = true;
+      const oldText = btn.textContent;
+      btn.textContent = "Đang tạo bài & ảnh...";
+      try {
+        const res = await fetch("/api/publish/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ topic, purpose, group_keywords, generate_image }),
+        });
+        const data = await res.json();
+        showToast(data.message || (data.ok ? "Đã tạo xong!" : "Có lỗi xảy ra"));
+        if (data.ok) {
+          _setPublishPreview(data.content, data.image_url, data.image_path);
+        }
+      } catch (_) {
+        showToast("Lỗi kết nối khi gọi AI tạo bài.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    }
+
+    async function loadKnownGroups() {
+      await fetchPublish();
+      if (!cachedKnownGroups.length) {
+        showToast("Chưa có group nào trong DB hoặc .env.");
+        return;
+      }
+      document.getElementById("pub-groups").value = cachedKnownGroups.slice(0, 10).join("\n");
+      showToast(`Đã nạp ${Math.min(cachedKnownGroups.length, 10)} group đầu tiên.`);
+    }
+
+    async function fetchPublish() {
+      try {
+        const res = await fetch("/api/publish");
+        const data = await res.json();
+        cachedKnownGroups = data.known_groups || [];
+        cachedCampaigns = data.campaigns || [];
+
+        const campTbody = document.getElementById("campaigns-tbody");
+        if (campTbody) {
+          if (!cachedCampaigns.length) {
+            campTbody.innerHTML = '<tr><td colspan="5" class="muted">Chưa có chiến dịch nào. Bấm <b>+ Tạo chiến dịch</b> để tạo và lưu dùng lại.</td></tr>';
+          } else {
+            campTbody.innerHTML = cachedCampaigns.map(c => {
+              const kws = (c.group_keywords || "").split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+              const kwPills = kws.map(k => `<span class="pill skip" style="margin:2px 4px 2px 0;">${escapeHtml(k)}</span>`).join("");
+              const profileBadge = c.post_to_profile ? '<span class="pill lead" style="margin:2px 4px 2px 0;">Trang cá nhân</span>' : "";
+              return `
+                <tr>
+                  <td>
+                    <b>${escapeHtml(c.name)}</b>
+                    <div class="muted" style="font-size:11.5px;margin-top:2px;">Tối đa ${c.max_groups_per_keyword || 5} group/từ khóa</div>
+                  </td>
+                  <td>${profileBadge}${kwPills || '<span class="muted">Không có từ khóa</span>'}</td>
+                  <td style="max-width:240px;">
+                    <div><b>${escapeHtml((c.topic || "").slice(0, 70))}</b></div>
+                    <div class="muted" style="font-size:12px;">${escapeHtml((c.purpose || "").slice(0, 80))}</div>
+                  </td>
+                  <td class="muted">
+                    <div><b>${c.run_count || 0}</b> lượt</div>
+                    <div style="font-size:11.5px;">${escapeHtml(c.last_run_at || "Chưa chạy")}</div>
+                  </td>
+                  <td>
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                      <button class="btn-primary" type="button" style="padding:5px 10px;font-size:12px;" onclick="runCampaign(${c.id}, true)">Chạy ngay</button>
+                      <button class="btn-ghost" type="button" style="padding:5px 10px;font-size:12px;" onclick="runCampaign(${c.id}, false)">Xếp hàng</button>
+                      <button class="btn-ghost" type="button" style="padding:5px 10px;font-size:12px;" onclick="openCampaignModal(${c.id})">Sửa</button>
+                      <button class="btn-ghost" type="button" style="padding:5px 10px;font-size:12px;" onclick="deleteCampaign(${c.id})">Xóa</button>
+                    </div>
+                  </td>
+                </tr>
+              `;
+            }).join("");
+          }
+        }
+
+        const tbody = document.getElementById("publish-tbody");
+        const tasks = data.tasks || [];
+        if (!tasks.length) {
+          tbody.innerHTML = '<tr><td colspan="5" class="muted">Chưa có tác vụ đăng bài nào.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = tasks.map(t => {
+          const pillClass = t.status === "done" ? "lead" : "skip";
+          const statusLabel = t.status === "done" ? "Đã đăng" : (t.status === "failed" ? "Lỗi" : "Chờ đăng");
+          let targetLabel = "";
+          if (t.target_type === "profile") {
+            targetLabel = "Trang cá nhân";
+          } else if (t.target_type === "keyword") {
+            targetLabel = `Từ khóa: <b>${escapeHtml(t.target_url)}</b> <span class="muted">(tối đa ${t.max_groups || 5} group)</span>`;
+          } else {
+            targetLabel = `<a href="${escapeHtml(t.target_url)}" target="_blank" rel="noopener">Group</a>`;
+          }
+          let imgBadge = "";
+          try {
+            const imgs = JSON.parse(t.image_paths || "[]");
+            if (Array.isArray(imgs) && imgs.length) {
+              imgBadge = ` <span class="pill skip" style="margin-left:4px;">+${imgs.length} ảnh</span>`;
+            }
+          } catch (_) {}
+          const noteColor = t.status === "failed" ? "var(--log-err)" : "var(--log-lead)";
+          const errHtml = t.error_msg ? `<div class="muted" style="color:${noteColor};margin-top:4px;">${escapeHtml(t.error_msg)}</div>` : "";
+          return `
+            <tr>
+              <td><span class="pill ${pillClass}">${statusLabel}</span></td>
+              <td>${targetLabel}${imgBadge}</td>
+              <td style="max-width:260px;">${escapeHtml((t.content || "").slice(0, 140))}${errHtml}</td>
+              <td class="muted">${escapeHtml(t.published_at || t.created_at || "")}</td>
+              <td><button class="btn-ghost" type="button" style="padding:4px 8px;font-size:12px;" onclick="deletePublishTask(${t.id})">Xóa</button></td>
+            </tr>
+          `;
+        }).join("");
+      } catch (_) {}
+    }
+
+    async function submitPublish(runNow) {
+      const post_to_profile = document.getElementById("pub-profile").checked;
+      const auto_generate_image = document.getElementById("pub-auto-image").checked;
+      const group_keywords = document.getElementById("pub-keywords").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+      const max_groups_per_keyword = parseInt(document.getElementById("pub-max-groups").value || "5", 10) || 5;
+      const topic = document.getElementById("pub-topic").value.trim();
+      const purpose = document.getElementById("pub-purpose").value.trim();
+
+      const group_urls = document.getElementById("pub-groups").value.split(/\n+/).map(s => s.trim()).filter(Boolean);
+      let image_paths = document.getElementById("pub-images").value.split(/\n+/).map(s => s.trim()).filter(Boolean);
+      if (!image_paths.length && generatedImagePath) {
+        image_paths = [generatedImagePath];
+      }
+      const content = document.getElementById("pub-content").value.trim();
+
+      const btnQ = document.getElementById("btn-queue-pub");
+      const btnR = document.getElementById("btn-run-pub");
+      btnQ.disabled = true;
+      btnR.disabled = true;
+      try {
+        const res = await fetch("/api/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            post_to_profile,
+            auto_generate_image,
+            group_keywords,
+            max_groups_per_keyword,
+            topic,
+            purpose,
+            group_urls,
+            image_paths,
+            content,
+            run_now: runNow,
+          }),
+        });
+        const data = await res.json();
+        showToast(data.message || (data.ok ? "Thành công" : "Có lỗi xảy ra"));
+        if (data.ok) {
+          if (data.content || data.image_url) {
+            _setPublishPreview(data.content, data.image_url, (data.image_paths || [])[0] || "");
+          }
+          fetchPublish();
+        }
+      } catch (_) {
+        showToast("Có lỗi kết nối khi gửi tác vụ đăng bài.");
+      } finally {
+        btnQ.disabled = false;
+        btnR.disabled = false;
+      }
+    }
+
+    async function deletePublishTask(id) {
+      const res = await fetch("/api/publish/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        showToast("Đã xóa tác vụ.");
+        fetchPublish();
+      }
+    }
+
+    function updateThemeButton() {
+      const btn = document.getElementById("btn-theme");
+      if (!btn) return;
+      const current = document.documentElement.getAttribute("data-theme") || "dark";
+      btn.textContent = current === "light" ? "🌙 Tối" : "☀️ Sáng";
+    }
+
+    function toggleTheme() {
+      const current = document.documentElement.getAttribute("data-theme") || "dark";
+      const next = current === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem("fb_lead_bot_theme", next);
+      } catch (_) {}
+      updateThemeButton();
+    }
+
+    updateThemeButton();
     fetchStatus();
     fetchLogs();
     fetchScreen();
     fetchRules();
     fetchSettings();
     fetchLeads();
+    fetchPublish();
     setInterval(fetchStatus, 2000);
     setInterval(fetchLogs, 1500);
     setInterval(() => {
       if (document.getElementById("auto-screen").checked) fetchScreen();
     }, 1500);
     setInterval(fetchLeads, 10000);
+    setInterval(fetchPublish, 8000);
   </script>
 </body>
 </html>

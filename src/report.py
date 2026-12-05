@@ -64,7 +64,7 @@ def export_commented_posts_report(db: LeadDatabase, output_path: Path) -> Path:
 def main() -> None:
     """Chạy xuất báo cáo thủ công: `python -m src.report`."""
     settings = load_settings()
-    db = LeadDatabase(settings.db_path)
+    db = LeadDatabase(settings.database_url)
     out = export_commented_posts_report(db, settings.report_path)
     print(f"Đã xuất báo cáo: {out}")
 

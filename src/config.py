@@ -19,7 +19,10 @@ class Settings:
     group_urls: list[str]
     group_search_keywords: list[str]
     max_groups_per_keyword: int
+    max_post_age_days: int
     max_comments_per_day: int
+    max_comments_per_window: int
+    comment_window_hours: float
     max_dms_per_day: int
     comment_delay_min_sec: int
     comment_delay_max_sec: int
@@ -27,7 +30,7 @@ class Settings:
     scan_interval_max_sec: int
     headless: bool
     browser_profile_dir: Path
-    db_path: Path
+    database_url: str
     pricing_rules_path: Path
     report_path: Path
     proxy_server: str | None
@@ -70,16 +73,19 @@ def load_settings() -> Settings:
         gemini_models=gemini_models,
         group_urls=group_urls,
         group_search_keywords=group_search_keywords,
-        max_groups_per_keyword=int(os.getenv("MAX_GROUPS_PER_KEYWORD", "5")),
+        max_groups_per_keyword=int(os.getenv("MAX_GROUPS_PER_KEYWORD", "25")),
+        max_post_age_days=int(os.getenv("MAX_POST_AGE_DAYS", "2")),
         max_comments_per_day=int(os.getenv("MAX_COMMENTS_PER_DAY", "10")),
+        max_comments_per_window=int(os.getenv("MAX_COMMENTS_PER_WINDOW", "3")),
+        comment_window_hours=float(os.getenv("COMMENT_WINDOW_HOURS", "2")),
         max_dms_per_day=int(os.getenv("MAX_DMS_PER_DAY", "8")),
-        comment_delay_min_sec=int(os.getenv("COMMENT_DELAY_MIN_SEC", "45")),
-        comment_delay_max_sec=int(os.getenv("COMMENT_DELAY_MAX_SEC", "90")),
+        comment_delay_min_sec=int(os.getenv("COMMENT_DELAY_MIN_SEC", "1800")),
+        comment_delay_max_sec=int(os.getenv("COMMENT_DELAY_MAX_SEC", "3600")),
         scan_interval_min_sec=int(os.getenv("SCAN_INTERVAL_MIN_SEC", "600")),
         scan_interval_max_sec=int(os.getenv("SCAN_INTERVAL_MAX_SEC", "1200")),
         headless=os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes"),
         browser_profile_dir=Path(os.getenv("BROWSER_PROFILE_DIR", "./data/browser_profile")),
-        db_path=Path(os.getenv("DB_PATH", "./data/leads.db")),
+        database_url=os.getenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:5432/fb_lead_bot").strip(),
         pricing_rules_path=Path(os.getenv("PRICING_RULES_PATH", "./pricing_rules.txt")),
         report_path=Path(os.getenv("REPORT_PATH", "./commented_posts_report.docx")),
         proxy_server=proxy,

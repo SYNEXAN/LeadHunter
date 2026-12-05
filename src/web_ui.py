@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -17,11 +16,15 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import dotenv_values
+from src.ai_agent import GeminiLeadAgent
+from src.config import load_settings
+from src.db import LeadDatabase
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 LOG_FILE = PROJECT_ROOT / "data" / "bot.log"
 SCREEN_FILE = PROJECT_ROOT / "data" / "playwright_screen.jpg"
+GENERATED_IMAGES_DIR = PROJECT_ROOT / "data" / "generated_images"
 ENV_FILE = PROJECT_ROOT / ".env"
 
 EDITABLE_ENV_KEYS = [
@@ -32,6 +35,7 @@ EDITABLE_ENV_KEYS = [
     "GROUP_URLS",
     "GROUP_SEARCH_KEYWORDS",
     "MAX_GROUPS_PER_KEYWORD",
+    "MAX_POST_AGE_DAYS",
     "MAX_COMMENTS_PER_DAY",
     "MAX_DMS_PER_DAY",
     "SCAN_INTERVAL_MIN_SEC",
@@ -82,24 +86,35 @@ class BotProcessManager:
                 "uptime_sec": int(time.time() - self._started_at) if running and self._started_at else 0,
             }
 
-    def start(self) -> dict:
+    def _start_cmd(self, extra_args: list[str] | None = None, banner: str = "Khởi chạy bot", ok_msg: str = "Đã khởi chạy bot.") -> dict:
         with self._lock:
             if self._is_running_unlocked():
                 return {"ok": False, "message": "Bot đang chạy rồi.", "status": self.status_unlocked()}
 
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_handle = open(self.log_path, "a", encoding="utf-8", buffering=1)
-            self._log_handle.write(f"\n=== Khởi chạy bot lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+            self._log_handle.write(f"\n=== {banner} lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
 
+            cmd = [sys.executable, "-u", "-m", "src.main", *(extra_args or [])]
             self._proc = subprocess.Popen(
-                [sys.executable, "-u", "-m", "src.main"],
+                cmd,
                 cwd=str(PROJECT_ROOT),
                 stdout=self._log_handle,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
             self._started_at = time.time()
-            return {"ok": True, "message": "Đã khởi chạy bot.", "status": self.status_unlocked()}
+            return {"ok": True, "message": ok_msg, "status": self.status_unlocked()}
+
+    def start(self) -> dict:
+        return self._start_cmd()
+
+    def start_publish_once(self) -> dict:
+        return self._start_cmd(
+            extra_args=["--publish-once"],
+            banner="Chạy 1 lượt tự động đăng bài",
+            ok_msg="Đã khởi chạy lượt tự động đăng bài! Theo dõi tiến trình tại tab Log.",
+        )
 
     def status_unlocked(self) -> dict:
         running = self._is_running_unlocked()
@@ -151,11 +166,9 @@ def _get_pricing_rules_path() -> Path:
     return path if path.is_absolute() else (PROJECT_ROOT / path)
 
 
-def _get_db_path() -> Path:
+def _get_database_url() -> str:
     env_vals = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
-    raw_path = (env_vals.get("DB_PATH") or "./data/leads.db").strip()
-    path = Path(raw_path)
-    return path if path.is_absolute() else (PROJECT_ROOT / path)
+    return (env_vals.get("DATABASE_URL") or "postgresql://postgres@127.0.0.1:5432/fb_lead_bot").strip()
 
 
 def _mask_secret(value: str) -> str:
@@ -218,57 +231,23 @@ def _write_settings(updates: dict[str, str]) -> None:
 
 
 def _read_leads_summary() -> dict:
-    db_path = _get_db_path()
     env_vals = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
     max_comments = int((env_vals.get("MAX_COMMENTS_PER_DAY") or "10").strip() or 10)
     max_dms = int((env_vals.get("MAX_DMS_PER_DAY") or "8").strip() or 8)
 
-    summary = {
-        "today_comments": 0,
-        "today_dms": 0,
-        "max_comments_per_day": max_comments,
-        "max_dms_per_day": max_dms,
-        "total_posts": 0,
-        "total_leads": 0,
-        "recent_leads": [],
-    }
-    if not db_path.exists():
-        return summary
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
     try:
-        today = date.today().isoformat()
-        row = conn.execute(
-            "SELECT comments_count, dms_count FROM daily_stats WHERE stat_date = ?",
-            (today,),
-        ).fetchone()
-        if row:
-            summary["today_comments"] = row["comments_count"]
-            summary["today_dms"] = row["dms_count"]
-
-        counts = conn.execute(
-            "SELECT COUNT(*) AS total, COALESCE(SUM(is_lead), 0) AS leads FROM posts"
-        ).fetchone()
-        if counts:
-            summary["total_posts"] = counts["total"]
-            summary["total_leads"] = counts["leads"]
-
-        rows = conn.execute(
-            """
-            SELECT post_url, author_name, content, is_lead, reason, commented, dm_sent,
-                   post_time, comment_text, comment_status, commented_at, created_at
-            FROM posts
-            ORDER BY is_lead DESC, created_at DESC
-            LIMIT 25
-            """
-        ).fetchall()
-        summary["recent_leads"] = [dict(r) for r in rows]
-    except sqlite3.Error:
-        pass
-    finally:
-        conn.close()
-    return summary
+        db = LeadDatabase(_get_database_url())
+        return db.get_leads_summary(max_comments=max_comments, max_dms=max_dms)
+    except Exception:
+        return {
+            "today_comments": 0,
+            "today_dms": 0,
+            "max_comments_per_day": max_comments,
+            "max_dms_per_day": max_dms,
+            "total_posts": 0,
+            "total_leads": 0,
+            "recent_leads": [],
+        }
 
 
 class BotRequestHandler(BaseHTTPRequestHandler):
@@ -330,6 +309,50 @@ class BotRequestHandler(BaseHTTPRequestHandler):
             self._send_json(_read_leads_summary())
             return
 
+        if path == "/api/publish":
+            db = LeadDatabase(_get_database_url())
+            env_vals = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
+            configured_groups = [
+                g.strip() for g in str(env_vals.get("GROUP_URLS") or "").split(",") if g.strip()
+            ]
+            known_groups = list(dict.fromkeys(configured_groups + db.get_known_group_urls(limit=50)))
+            self._send_json({
+                "tasks": db.get_publish_tasks(limit=50),
+                "campaigns": db.get_publish_campaigns(limit=50),
+                "known_groups": known_groups,
+                "bot_running": BOT_MANAGER.is_running(),
+            })
+            return
+
+        if path == "/api/publish/campaigns":
+            db = LeadDatabase(_get_database_url())
+            self._send_json({"ok": True, "campaigns": db.get_publish_campaigns(limit=50)})
+            return
+
+        if path == "/api/generated-image":
+            qs = parse_qs(parsed.query)
+            raw_name = (qs.get("name") or [""])[0].strip()
+            safe_name = Path(raw_name).name
+            if not safe_name:
+                self._send_json({"ok": False, "message": "Thiếu tên ảnh"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            img_path = (GENERATED_IMAGES_DIR / safe_name).resolve()
+            if img_path.parent != GENERATED_IMAGES_DIR.resolve() or not img_path.exists():
+                self._send_json({"ok": False, "message": "Không tìm thấy ảnh"}, status=HTTPStatus.NOT_FOUND)
+                return
+            try:
+                data = img_path.read_bytes()
+                ctype = "image/jpeg" if img_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                self._send_json({"ok": False}, status=HTTPStatus.NOT_FOUND)
+            return
+
         if path == "/api/screen":
             if not SCREEN_FILE.exists():
                 self._send_json({"ok": False, "message": "Chưa có ảnh màn hình"}, status=HTTPStatus.NOT_FOUND)
@@ -384,6 +407,338 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                     return
                 _write_settings(settings)
                 self._send_json({"ok": True, "message": "Đã lưu cấu hình .env! (Khởi động lại bot nếu đang chạy để áp dụng cài đặt mới)"})
+                return
+
+            if path == "/api/publish/generate":
+                data = self._read_json_body()
+                topic = str(data.get("topic", "")).strip()
+                purpose = str(data.get("purpose", "")).strip()
+                raw_kw = data.get("group_keywords") or []
+                keywords = (
+                    [str(k).strip() for k in raw_kw if str(k).strip()]
+                    if isinstance(raw_kw, list)
+                    else [k.strip() for k in str(raw_kw).replace("\n", ",").split(",") if k.strip()]
+                )
+                generate_image = bool(data.get("generate_image", True))
+
+                if not topic and not purpose:
+                    self._send_json(
+                        {"ok": False, "message": "Vui lòng nhập ít nhất Chủ đề hoặc Mục đích bài viết."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                settings = load_settings()
+                if not settings.gemini_api_keys:
+                    self._send_json(
+                        {"ok": False, "message": "Thiếu GEMINI_API_KEY trong phần Cài đặt (.env)."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                agent = GeminiLeadAgent(
+                    api_keys=settings.gemini_api_keys,
+                    models=settings.gemini_models,
+                    pricing_rules_path=_get_pricing_rules_path(),
+                )
+                generated = agent.generate_publish_post(topic=topic, purpose=purpose, keywords=keywords)
+                img_path_str = ""
+                img_url = ""
+                if generate_image:
+                    img_path = agent.generate_post_image(generated, GENERATED_IMAGES_DIR)
+                    img_path_str = str(img_path)
+                    img_url = f"/api/generated-image?name={img_path.name}"
+
+                self._send_json({
+                    "ok": True,
+                    "message": "AI đã tạo xong nội dung bài viết" + (" và ảnh minh họa!" if img_path_str else "!"),
+                    "content": generated.post_content,
+                    "image_path": img_path_str,
+                    "image_url": img_url,
+                })
+                return
+
+            if path == "/api/publish":
+                data = self._read_json_body()
+                content = str(data.get("content", "")).strip()
+                topic = str(data.get("topic", "")).strip()
+                purpose = str(data.get("purpose", "")).strip()
+                post_to_profile = bool(data.get("post_to_profile", False))
+                auto_generate_image = bool(data.get("auto_generate_image", True))
+                max_groups_per_keyword = max(1, min(25, int(data.get("max_groups_per_keyword") or 5)))
+
+                raw_kw = data.get("group_keywords") or []
+                group_keywords = (
+                    [str(k).strip() for k in raw_kw if str(k).strip()]
+                    if isinstance(raw_kw, list)
+                    else [k.strip() for k in str(raw_kw).replace("\n", ",").split(",") if k.strip()]
+                )
+
+                raw_groups = data.get("group_urls") or []
+                group_urls = [str(u).strip() for u in raw_groups if str(u).strip()]
+                raw_images = data.get("image_paths") or []
+                image_paths = [str(p).strip() for p in raw_images if str(p).strip()]
+                run_now = bool(data.get("run_now", False))
+
+                if not post_to_profile and not group_keywords and not group_urls:
+                    self._send_json(
+                        {"ok": False, "message": "Hãy nhập Từ khóa tìm Group hoặc chọn Trang cá nhân / URL Group."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                generated_img_url = ""
+                if not content:
+                    if not topic and not purpose:
+                        self._send_json(
+                            {"ok": False, "message": "Vui lòng nhập Chủ đề / Mục đích bài viết (hoặc nhập sẵn nội dung)."},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    settings = load_settings()
+                    if not settings.gemini_api_keys:
+                        self._send_json(
+                            {"ok": False, "message": "Thiếu GEMINI_API_KEY trong phần Cài đặt (.env) để AI tự viết bài."},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    agent = GeminiLeadAgent(
+                        api_keys=settings.gemini_api_keys,
+                        models=settings.gemini_models,
+                        pricing_rules_path=_get_pricing_rules_path(),
+                    )
+                    generated = agent.generate_publish_post(
+                        topic=topic,
+                        purpose=purpose,
+                        keywords=group_keywords,
+                    )
+                    content = generated.post_content
+                    if auto_generate_image and not image_paths:
+                        img_path = agent.generate_post_image(generated, GENERATED_IMAGES_DIR)
+                        image_paths = [str(img_path)]
+                        generated_img_url = f"/api/generated-image?name={img_path.name}"
+
+                db = LeadDatabase(_get_database_url())
+                created_ids: list[int] = []
+                if post_to_profile:
+                    created_ids.append(
+                        db.enqueue_publish_task("profile", "https://www.facebook.com/me", content, image_paths)
+                    )
+                for kw in dict.fromkeys(group_keywords):
+                    created_ids.append(
+                        db.enqueue_publish_task(
+                            "keyword",
+                            kw,
+                            content,
+                            image_paths,
+                            max_groups=max_groups_per_keyword,
+                        )
+                    )
+                for g_url in dict.fromkeys(group_urls):
+                    created_ids.append(db.enqueue_publish_task("group", g_url, content, image_paths))
+
+                if run_now:
+                    if BOT_MANAGER.is_running():
+                        self._send_json({
+                            "ok": True,
+                            "message": f"Đã thêm {len(created_ids)} tác vụ vào hàng đợi. Bot đang chạy sẽ tự động tìm group & đăng bài!",
+                            "content": content,
+                            "image_paths": image_paths,
+                            "image_url": generated_img_url,
+                        })
+                    else:
+                        res = BOT_MANAGER.start_publish_once()
+                        self._send_json({
+                            "ok": res.get("ok", True),
+                            "message": f"Đã thêm {len(created_ids)} tác vụ và khởi chạy lượt tìm group & đăng ngay!",
+                            "content": content,
+                            "image_paths": image_paths,
+                            "image_url": generated_img_url,
+                        })
+                else:
+                    self._send_json({
+                        "ok": True,
+                        "message": f"Đã thêm {len(created_ids)} tác vụ vào hàng đợi đăng bài.",
+                        "content": content,
+                        "image_paths": image_paths,
+                        "image_url": generated_img_url,
+                    })
+                return
+
+            if path == "/api/publish/campaigns":
+                data = self._read_json_body()
+                campaign_id = int(data.get("id") or 0)
+                name = str(data.get("name", "")).strip()
+                post_to_profile = bool(data.get("post_to_profile", False))
+                auto_generate_image = bool(data.get("auto_generate_image", True))
+                max_groups_per_keyword = max(1, min(25, int(data.get("max_groups_per_keyword") or 5)))
+                topic = str(data.get("topic", "")).strip()
+                purpose = str(data.get("purpose", "")).strip()
+                default_content = str(data.get("default_content", "")).strip()
+
+                raw_kw = data.get("group_keywords") or []
+                group_keywords = (
+                    [str(k).strip() for k in raw_kw if str(k).strip()]
+                    if isinstance(raw_kw, list)
+                    else [k.strip() for k in str(raw_kw).replace("\n", ",").split(",") if k.strip()]
+                )
+                raw_imgs = data.get("default_image_paths") or []
+                default_image_paths = [str(p).strip() for p in raw_imgs if str(p).strip()]
+
+                if not name:
+                    self._send_json(
+                        {"ok": False, "message": "Vui lòng nhập Tên chiến dịch."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if not post_to_profile and not group_keywords:
+                    self._send_json(
+                        {"ok": False, "message": "Chiến dịch cần có ít nhất 1 Từ khóa tìm Group hoặc chọn Trang cá nhân."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if not topic and not purpose and not default_content:
+                    self._send_json(
+                        {"ok": False, "message": "Vui lòng nhập Chủ đề hoặc Mục đích bài viết cho chiến dịch."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                db = LeadDatabase(_get_database_url())
+                if campaign_id > 0:
+                    db.update_publish_campaign(
+                        campaign_id=campaign_id,
+                        name=name,
+                        post_to_profile=post_to_profile,
+                        group_keywords=group_keywords,
+                        max_groups_per_keyword=max_groups_per_keyword,
+                        topic=topic,
+                        purpose=purpose,
+                        auto_generate_image=auto_generate_image,
+                        default_content=default_content,
+                        default_image_paths=default_image_paths,
+                    )
+                    saved = db.get_publish_campaign(campaign_id)
+                    self._send_json({"ok": True, "message": f"Đã cập nhật chiến dịch '{name}'!", "campaign": saved})
+                else:
+                    new_id = db.create_publish_campaign(
+                        name=name,
+                        post_to_profile=post_to_profile,
+                        group_keywords=group_keywords,
+                        max_groups_per_keyword=max_groups_per_keyword,
+                        topic=topic,
+                        purpose=purpose,
+                        auto_generate_image=auto_generate_image,
+                        default_content=default_content,
+                        default_image_paths=default_image_paths,
+                    )
+                    saved = db.get_publish_campaign(new_id)
+                    self._send_json({"ok": True, "message": f"Đã lưu chiến dịch '{name}'!", "campaign": saved})
+                return
+
+            if path == "/api/publish/campaigns/run":
+                data = self._read_json_body()
+                campaign_id = int(data.get("id") or 0)
+                run_now = bool(data.get("run_now", False))
+                db = LeadDatabase(_get_database_url())
+                camp = db.get_publish_campaign(campaign_id)
+                if not camp:
+                    self._send_json({"ok": False, "message": "Không tìm thấy chiến dịch."}, status=HTTPStatus.NOT_FOUND)
+                    return
+
+                group_keywords = [
+                    k.strip() for k in str(camp.get("group_keywords") or "").replace("\n", ",").split(",") if k.strip()
+                ]
+                post_to_profile = bool(camp.get("post_to_profile"))
+                max_groups = int(camp.get("max_groups_per_keyword") or 5)
+                auto_generate_image = bool(camp.get("auto_generate_image"))
+                topic = str(camp.get("topic") or "").strip()
+                purpose = str(camp.get("purpose") or "").strip()
+
+                content = str(camp.get("default_content") or "").strip()
+                try:
+                    image_paths = json.loads(camp.get("default_image_paths") or "[]")
+                    if not isinstance(image_paths, list):
+                        image_paths = []
+                except Exception:
+                    image_paths = []
+
+                # Nếu chiến dịch dùng gợi ý (topic/purpose) thì AI tự sinh bài mới & ảnh mới mỗi lần chạy
+                if topic or purpose:
+                    settings = load_settings()
+                    if not settings.gemini_api_keys:
+                        if not content:
+                            self._send_json(
+                                {"ok": False, "message": "Thiếu GEMINI_API_KEY trong .env để chạy chiến dịch AI."},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                    else:
+                        agent = GeminiLeadAgent(
+                            api_keys=settings.gemini_api_keys,
+                            models=settings.gemini_models,
+                            pricing_rules_path=_get_pricing_rules_path(),
+                        )
+                        generated = agent.generate_publish_post(
+                            topic=topic,
+                            purpose=purpose,
+                            keywords=group_keywords,
+                        )
+                        content = generated.post_content
+                        if auto_generate_image:
+                            img_path = agent.generate_post_image(generated, GENERATED_IMAGES_DIR)
+                            image_paths = [str(img_path)]
+
+                if not content:
+                    self._send_json(
+                        {"ok": False, "message": "Chiến dịch chưa có nội dung hoặc chủ đề/mục đích."},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                created_ids: list[int] = []
+                if post_to_profile:
+                    created_ids.append(
+                        db.enqueue_publish_task("profile", "https://www.facebook.com/me", content, image_paths)
+                    )
+                for kw in dict.fromkeys(group_keywords):
+                    created_ids.append(
+                        db.enqueue_publish_task("keyword", kw, content, image_paths, max_groups=max_groups)
+                    )
+
+                db.record_campaign_run(campaign_id)
+                if run_now:
+                    if BOT_MANAGER.is_running():
+                        msg = f"Đã kích hoạt chiến dịch '{camp['name']}' ({len(created_ids)} tác vụ). Bot đang chạy sẽ tự động thực thi!"
+                    else:
+                        BOT_MANAGER.start_publish_once()
+                        msg = f"Đã kích hoạt chiến dịch '{camp['name']}' và bắt đầu đăng ngay!"
+                else:
+                    msg = f"Đã xếp {len(created_ids)} tác vụ từ chiến dịch '{camp['name']}' vào hàng đợi!"
+
+                self._send_json({"ok": True, "message": msg})
+                return
+
+            if path == "/api/publish/campaigns/delete":
+                data = self._read_json_body()
+                campaign_id = int(data.get("id") or 0)
+                if campaign_id <= 0:
+                    self._send_json({"ok": False, "message": "ID chiến dịch không hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                db = LeadDatabase(_get_database_url())
+                db.delete_publish_campaign(campaign_id)
+                self._send_json({"ok": True, "message": "Đã xóa chiến dịch."})
+                return
+
+            if path == "/api/publish/delete":
+                data = self._read_json_body()
+                task_id = int(data.get("id", 0))
+                if task_id <= 0:
+                    self._send_json({"ok": False, "message": "ID tác vụ không hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                db = LeadDatabase(_get_database_url())
+                db.delete_publish_task(task_id)
+                self._send_json({"ok": True, "message": "Đã xóa tác vụ đăng bài."})
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

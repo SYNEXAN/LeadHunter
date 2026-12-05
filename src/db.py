@@ -1,26 +1,25 @@
-"""Quản lý cơ sở dữ liệu SQLite để chống trùng lặp và lưu lịch sử tư vấn."""
+"""Quản lý cơ sở dữ liệu PostgreSQL để chống trùng lặp và lưu lịch sử tư vấn."""
 
-import sqlite3
-from datetime import date, datetime
-from pathlib import Path
+import json
+from datetime import date, datetime, timedelta
+
+import psycopg
+from psycopg.rows import dict_row
 
 
 class LeadDatabase:
-    """Lưu trữ bài viết đã quét, khách hàng đã tương tác và lịch sử hội thoại."""
+    """Lưu trữ bài viết đã quét, bình luận, khách hàng đã tương tác và lịch sử hội thoại."""
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, database_url: str) -> None:
+        self.database_url = database_url
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self) -> psycopg.Connection:
+        return psycopg.connect(self.database_url, row_factory=dict_row)
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            conn.executescript(
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS posts (
                     post_url TEXT PRIMARY KEY,
@@ -37,37 +36,106 @@ class LeadDatabase:
                     comment_status TEXT,
                     commented_at TEXT,
                     created_at TEXT NOT NULL
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS comments (
+                    id SERIAL PRIMARY KEY,
+                    post_url TEXT NOT NULL REFERENCES posts(post_url) ON DELETE CASCADE,
+                    author_profile_url TEXT,
+                    author_name TEXT,
+                    comment_text TEXT NOT NULL,
+                    comment_status TEXT,
+                    commented_at TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS conversations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id SERIAL PRIMARY KEY,
                     author_profile_url TEXT NOT NULL,
                     author_name TEXT,
-                    role TEXT NOT NULL, -- 'user' hoặc 'assistant'
+                    post_url TEXT REFERENCES posts(post_url) ON DELETE SET NULL,
+                    comment_id INTEGER REFERENCES comments(id) ON DELETE SET NULL,
+                    role TEXT NOT NULL,
                     message TEXT NOT NULL,
                     created_at TEXT NOT NULL
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS daily_stats (
                     stat_date TEXT PRIMARY KEY,
                     comments_count INTEGER NOT NULL DEFAULT 0,
                     dms_count INTEGER NOT NULL DEFAULT 0
-                );
+                )
                 """
             )
-            existing_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(posts)").fetchall()
-            }
-            for col in ("post_time", "comment_text", "comment_status", "commented_at"):
-                if col not in existing_cols:
-                    conn.execute(f"ALTER TABLE posts ADD COLUMN {col} TEXT")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publish_tasks (
+                    id SERIAL PRIMARY KEY,
+                    target_type TEXT NOT NULL,
+                    target_url TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    image_paths TEXT,
+                    max_groups INTEGER NOT NULL DEFAULT 5,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error_msg TEXT,
+                    created_at TEXT NOT NULL,
+                    published_at TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publish_campaigns (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    post_to_profile INTEGER NOT NULL DEFAULT 1,
+                    group_keywords TEXT NOT NULL DEFAULT '',
+                    max_groups_per_keyword INTEGER NOT NULL DEFAULT 5,
+                    topic TEXT NOT NULL DEFAULT '',
+                    purpose TEXT NOT NULL DEFAULT '',
+                    auto_generate_image INTEGER NOT NULL DEFAULT 1,
+                    default_content TEXT NOT NULL DEFAULT '',
+                    default_image_paths TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    run_count INTEGER NOT NULL DEFAULT 0,
+                    last_run_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+            conn.execute(
+                "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS post_url TEXT REFERENCES posts(post_url) ON DELETE SET NULL"
+            )
+            conn.execute(
+                "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS comment_id INTEGER REFERENCES comments(id) ON DELETE SET NULL"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_comments_post_url ON comments(post_url)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_profile ON conversations(author_profile_url)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_post_url ON conversations(post_url)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_comment_id ON conversations(comment_id)"
+            )
 
     def is_post_seen(self, post_url: str) -> bool:
         """Kiểm tra bài viết đã từng được quét chưa."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM posts WHERE post_url = ?", (post_url,)
+                "SELECT 1 FROM posts WHERE post_url = %s", (post_url,)
             ).fetchone()
             return row is not None
 
@@ -77,7 +145,7 @@ class LeadDatabase:
             return False
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM posts WHERE author_profile_url = ? AND dm_sent = 1",
+                "SELECT 1 FROM posts WHERE author_profile_url = %s AND dm_sent = 1",
                 (author_profile_url,),
             ).fetchone()
             return row is not None
@@ -97,10 +165,11 @@ class LeadDatabase:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO posts (
+                INSERT INTO posts (
                     post_url, group_url, author_name, author_profile_url,
                     content, is_lead, reason, post_time, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (post_url) DO NOTHING
                 """,
                 (
                     post_url,
@@ -120,38 +189,72 @@ class LeadDatabase:
         post_url: str,
         comment_text: str = "",
         comment_status: str = "Đã gửi",
-    ) -> None:
-        """Đánh dấu đã bình luận, lưu nội dung comment, thời gian comment và tăng bộ đếm trong ngày."""
+    ) -> int | None:
+        """Đánh dấu đã bình luận, lưu vào bảng `comments`, liên kết hội thoại và tăng bộ đếm ngày."""
         today = date.today().isoformat()
-        commented_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_local = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_utc = datetime.utcnow().isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE posts
-                SET commented = 1, comment_text = ?, comment_status = ?, commented_at = ?
-                WHERE post_url = ?
+                SET commented = 1, comment_text = %s, comment_status = %s, commented_at = %s
+                WHERE post_url = %s
                 """,
-                (comment_text, comment_status, commented_at, post_url),
+                (comment_text, comment_status, now_local, post_url),
             )
+            post_row = conn.execute(
+                "SELECT author_profile_url, author_name FROM posts WHERE post_url = %s",
+                (post_url,),
+            ).fetchone()
+            comment_row = conn.execute(
+                """
+                INSERT INTO comments (
+                    post_url, author_profile_url, author_name,
+                    comment_text, comment_status, commented_at, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    post_url,
+                    post_row["author_profile_url"] if post_row else "",
+                    post_row["author_name"] if post_row else "",
+                    comment_text or "",
+                    comment_status,
+                    now_local,
+                    now_utc,
+                ),
+            ).fetchone()
+            comment_id = int(comment_row["id"]) if comment_row else None
+            if comment_id is not None:
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET comment_id = %s
+                    WHERE post_url = %s AND comment_id IS NULL
+                    """,
+                    (comment_id, post_url),
+                )
             conn.execute(
                 """
                 INSERT INTO daily_stats (stat_date, comments_count, dms_count)
-                VALUES (?, 1, 0)
-                ON CONFLICT(stat_date) DO UPDATE SET comments_count = comments_count + 1
+                VALUES (%s, 1, 0)
+                ON CONFLICT (stat_date) DO UPDATE SET comments_count = daily_stats.comments_count + 1
                 """,
                 (today,),
             )
+            return comment_id
 
     def mark_dm_sent(self, post_url: str) -> None:
         """Đánh dấu đã gửi tin nhắn mở đầu và tăng bộ đếm trong ngày."""
         today = date.today().isoformat()
         with self._connect() as conn:
-            conn.execute("UPDATE posts SET dm_sent = 1 WHERE post_url = ?", (post_url,))
+            conn.execute("UPDATE posts SET dm_sent = 1 WHERE post_url = %s", (post_url,))
             conn.execute(
                 """
                 INSERT INTO daily_stats (stat_date, comments_count, dms_count)
-                VALUES (?, 0, 1)
-                ON CONFLICT(stat_date) DO UPDATE SET dms_count = dms_count + 1
+                VALUES (%s, 0, 1)
+                ON CONFLICT (stat_date) DO UPDATE SET dms_count = daily_stats.dms_count + 1
                 """,
                 (today,),
             )
@@ -161,26 +264,92 @@ class LeadDatabase:
         today = date.today().isoformat()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT comments_count, dms_count FROM daily_stats WHERE stat_date = ?",
+                "SELECT comments_count, dms_count FROM daily_stats WHERE stat_date = %s",
                 (today,),
             ).fetchone()
             if not row:
                 return (0, 0)
             return (int(row["comments_count"]), int(row["dms_count"]))
 
-    def append_message(
-        self, author_profile_url: str, author_name: str, role: str, message: str
-    ) -> None:
-        """Lưu lịch sử tin nhắn với một khách hàng."""
+    def get_recent_comments_count(self, hours: float = 2.0) -> int:
+        """Đếm số bài đã comment thành công trong `hours` giờ gần nhất."""
+        cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total
+                FROM posts
+                WHERE commented = 1 AND commented_at IS NOT NULL AND commented_at >= %s
+                """,
+                (cutoff,),
+            ).fetchone()
+            return int(row["total"]) if row else 0
+
+    def get_last_commented_at(self) -> datetime | None:
+        """Lấy thời điểm comment thành công gần nhất (theo giờ local)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT commented_at
+                FROM posts
+                WHERE commented = 1 AND commented_at IS NOT NULL
+                ORDER BY commented_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row or not row["commented_at"]:
+                return None
+            try:
+                return datetime.strptime(str(row["commented_at"]), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+
+    def append_message(
+        self,
+        author_profile_url: str,
+        author_name: str,
+        role: str,
+        message: str,
+        post_url: str | None = None,
+        comment_id: int | None = None,
+    ) -> None:
+        """Lưu lịch sử tin nhắn với khách hàng và tự động liên kết bài viết + comment."""
+        with self._connect() as conn:
+            resolved_post_url = post_url
+            if not resolved_post_url and author_profile_url:
+                post_row = conn.execute(
+                    """
+                    SELECT post_url
+                    FROM posts
+                    WHERE author_profile_url = %s
+                    ORDER BY dm_sent DESC, commented DESC, created_at DESC
+                    LIMIT 1
+                    """,
+                    (author_profile_url,),
+                ).fetchone()
+                if post_row:
+                    resolved_post_url = post_row["post_url"]
+
+            resolved_comment_id = comment_id
+            if resolved_comment_id is None and resolved_post_url:
+                c_row = conn.execute(
+                    "SELECT id FROM comments WHERE post_url = %s ORDER BY id DESC LIMIT 1",
+                    (resolved_post_url,),
+                ).fetchone()
+                if c_row:
+                    resolved_comment_id = int(c_row["id"])
+
             conn.execute(
                 """
-                INSERT INTO conversations (author_profile_url, author_name, role, message, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO conversations (
+                    author_profile_url, author_name, post_url, comment_id, role, message, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     author_profile_url,
                     author_name,
+                    resolved_post_url,
+                    resolved_comment_id,
                     role,
                     message,
                     datetime.utcnow().isoformat(),
@@ -195,12 +364,33 @@ class LeadDatabase:
             rows = conn.execute(
                 """
                 SELECT role, message FROM conversations
-                WHERE author_profile_url = ?
-                ORDER BY id DESC LIMIT ?
+                WHERE author_profile_url = %s
+                ORDER BY id DESC LIMIT %s
                 """,
                 (author_profile_url, limit),
             ).fetchall()
         return [{"role": r["role"], "message": r["message"]} for r in reversed(rows)]
+
+    def get_conversation_with_context(
+        self, author_profile_url: str, limit: int = 20
+    ) -> list[dict]:
+        """Lấy lịch sử hội thoại kèm nội dung bài viết và nội dung comment đã liên kết."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.author_profile_url, c.author_name, c.role, c.message, c.created_at,
+                       c.post_url, p.content AS post_content,
+                       c.comment_id, cm.comment_text AS comment_content
+                FROM conversations c
+                LEFT JOIN posts p ON p.post_url = c.post_url
+                LEFT JOIN comments cm ON cm.id = c.comment_id
+                WHERE c.author_profile_url = %s
+                ORDER BY c.id DESC
+                LIMIT %s
+                """,
+                (author_profile_url, limit),
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     def get_active_lead_names(self) -> set[str]:
         """Lấy danh sách tên các khách hàng đã từng được bot nhắn tin."""
@@ -214,7 +404,7 @@ class LeadDatabase:
         """Tìm URL profile từ tên tác giả đã lưu."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT author_profile_url FROM posts WHERE author_name = ? AND dm_sent = 1 LIMIT 1",
+                "SELECT author_profile_url FROM posts WHERE author_name = %s AND dm_sent = 1 LIMIT 1",
                 (author_name,),
             ).fetchone()
         return row["author_profile_url"] if row else None
@@ -223,7 +413,7 @@ class LeadDatabase:
         """Lấy nội dung tin nhắn gần nhất đã lưu trong DB cho khách hàng này."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT message FROM conversations WHERE author_profile_url = ? ORDER BY id DESC LIMIT 1",
+                "SELECT message FROM conversations WHERE author_profile_url = %s ORDER BY id DESC LIMIT 1",
                 (author_profile_url,),
             ).fetchone()
         return row["message"] if row else None
@@ -241,3 +431,258 @@ class LeadDatabase:
                 """
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_leads_summary(self, max_comments: int, max_dms: int) -> dict:
+        """Tổng hợp thống kê hôm nay và 25 bài viết/lead gần nhất cho Web UI."""
+        summary = {
+            "today_comments": 0,
+            "today_dms": 0,
+            "max_comments_per_day": max_comments,
+            "max_dms_per_day": max_dms,
+            "total_posts": 0,
+            "total_leads": 0,
+            "recent_leads": [],
+        }
+        today = date.today().isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT comments_count, dms_count FROM daily_stats WHERE stat_date = %s",
+                (today,),
+            ).fetchone()
+            if row:
+                summary["today_comments"] = int(row["comments_count"])
+                summary["today_dms"] = int(row["dms_count"])
+
+            counts = conn.execute(
+                "SELECT COUNT(*) AS total, COALESCE(SUM(is_lead), 0) AS leads FROM posts"
+            ).fetchone()
+            if counts:
+                summary["total_posts"] = int(counts["total"])
+                summary["total_leads"] = int(counts["leads"])
+
+            rows = conn.execute(
+                """
+                SELECT post_url, author_name, content, is_lead, reason, commented, dm_sent,
+                       post_time, comment_text, comment_status, commented_at, created_at
+                FROM posts
+                ORDER BY is_lead DESC, created_at DESC
+                LIMIT 25
+                """
+            ).fetchall()
+            summary["recent_leads"] = [dict(r) for r in rows]
+        return summary
+
+    def enqueue_publish_task(
+        self,
+        target_type: str,
+        target_url: str,
+        content: str,
+        image_paths: list[str] | None = None,
+        max_groups: int = 5,
+    ) -> int:
+        """Thêm một tác vụ đăng bài vào hàng đợi."""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        images_json = json.dumps(image_paths or [], ensure_ascii=False)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO publish_tasks (target_type, target_url, content, image_paths, max_groups, status, created_at)
+                VALUES (%s, %s, %s, %s, %s, 'pending', %s)
+                RETURNING id
+                """,
+                (target_type, target_url, content, images_json, max(1, int(max_groups)), now_str),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def get_pending_publish_tasks(self, limit: int = 20) -> list[dict]:
+        """Lấy danh sách tác vụ đăng bài đang chờ xử lý."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, target_type, target_url, content, image_paths, max_groups, status, error_msg, created_at, published_at
+                FROM publish_tasks
+                WHERE status = 'pending'
+                ORDER BY id ASC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_publish_tasks(self, limit: int = 50) -> list[dict]:
+        """Lấy danh sách tác vụ đăng bài gần nhất để hiển thị trên UI."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, target_type, target_url, content, image_paths, max_groups, status, error_msg, created_at, published_at
+                FROM publish_tasks
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_publish_task_done(self, task_id: int, note: str | None = None) -> None:
+        """Đánh dấu đã đăng bài thành công."""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE publish_tasks SET status = 'done', error_msg = %s, published_at = %s WHERE id = %s",
+                (note, now_str, task_id),
+            )
+
+    def mark_publish_task_failed(self, task_id: int, error_msg: str) -> None:
+        """Đánh dấu đăng bài thất bại kèm thông báo lỗi."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE publish_tasks SET status = 'failed', error_msg = %s WHERE id = %s",
+                (error_msg, task_id),
+            )
+
+    def delete_publish_task(self, task_id: int) -> None:
+        """Xóa một tác vụ đăng bài khỏi hàng đợi/lịch sử."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM publish_tasks WHERE id = %s", (task_id,))
+
+    def create_publish_campaign(
+        self,
+        name: str,
+        post_to_profile: bool,
+        group_keywords: list[str],
+        max_groups_per_keyword: int,
+        topic: str,
+        purpose: str,
+        auto_generate_image: bool,
+        default_content: str = "",
+        default_image_paths: list[str] | None = None,
+    ) -> int:
+        """Tạo mới một chiến dịch đăng bài để lưu và tái sử dụng."""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        kw_str = "\n".join(k.strip() for k in group_keywords if k.strip())
+        imgs_json = json.dumps(default_image_paths or [], ensure_ascii=False)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO publish_campaigns (
+                    name, post_to_profile, group_keywords, max_groups_per_keyword,
+                    topic, purpose, auto_generate_image, default_content, default_image_paths,
+                    status, run_count, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', 0, %s, %s)
+                RETURNING id
+                """,
+                (
+                    name.strip(),
+                    1 if post_to_profile else 0,
+                    kw_str,
+                    max(1, min(25, int(max_groups_per_keyword or 5))),
+                    topic.strip(),
+                    purpose.strip(),
+                    1 if auto_generate_image else 0,
+                    default_content.strip(),
+                    imgs_json,
+                    now_str,
+                    now_str,
+                ),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def update_publish_campaign(
+        self,
+        campaign_id: int,
+        name: str,
+        post_to_profile: bool,
+        group_keywords: list[str],
+        max_groups_per_keyword: int,
+        topic: str,
+        purpose: str,
+        auto_generate_image: bool,
+        default_content: str = "",
+        default_image_paths: list[str] | None = None,
+    ) -> None:
+        """Cập nhật thông tin một chiến dịch đăng bài đã lưu."""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        kw_str = "\n".join(k.strip() for k in group_keywords if k.strip())
+        imgs_json = json.dumps(default_image_paths or [], ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE publish_campaigns
+                SET name = %s, post_to_profile = %s, group_keywords = %s, max_groups_per_keyword = %s,
+                    topic = %s, purpose = %s, auto_generate_image = %s, default_content = %s,
+                    default_image_paths = %s, updated_at = %s
+                WHERE id = %s
+                """,
+                (
+                    name.strip(),
+                    1 if post_to_profile else 0,
+                    kw_str,
+                    max(1, min(25, int(max_groups_per_keyword or 5))),
+                    topic.strip(),
+                    purpose.strip(),
+                    1 if auto_generate_image else 0,
+                    default_content.strip(),
+                    imgs_json,
+                    now_str,
+                    campaign_id,
+                ),
+            )
+
+    def get_publish_campaigns(self, limit: int = 50) -> list[dict]:
+        """Lấy danh sách chiến dịch đăng bài đã lưu."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name, post_to_profile, group_keywords, max_groups_per_keyword,
+                       topic, purpose, auto_generate_image, default_content, default_image_paths,
+                       status, run_count, last_run_at, created_at, updated_at
+                FROM publish_campaigns
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_publish_campaign(self, campaign_id: int) -> dict | None:
+        """Lấy chi tiết một chiến dịch đăng bài theo ID."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, name, post_to_profile, group_keywords, max_groups_per_keyword,
+                       topic, purpose, auto_generate_image, default_content, default_image_paths,
+                       status, run_count, last_run_at, created_at, updated_at
+                FROM publish_campaigns
+                WHERE id = %s
+                """,
+                (campaign_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_campaign_run(self, campaign_id: int) -> None:
+        """Ghi nhận thêm 1 lượt chạy cho chiến dịch."""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE publish_campaigns
+                SET run_count = run_count + 1, last_run_at = %s, updated_at = %s
+                WHERE id = %s
+                """,
+                (now_str, now_str, campaign_id),
+            )
+
+    def delete_publish_campaign(self, campaign_id: int) -> None:
+        """Xóa một chiến dịch đăng bài."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM publish_campaigns WHERE id = %s", (campaign_id,))
+
+    def get_known_group_urls(self, limit: int = 50) -> list[str]:
+        """Lấy danh sách URL các group đã từng quét trong DB."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT group_url FROM posts WHERE group_url IS NOT NULL AND group_url != '' LIMIT %s",
+                (limit,),
+            ).fetchall()
+        return [str(r["group_url"]) for r in rows]

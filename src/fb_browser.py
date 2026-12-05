@@ -1,13 +1,231 @@
 """Module tự động hóa trình duyệt Facebook bằng Playwright."""
 
+import logging
 import os
 import random
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote_plus
-from playwright.sync_api import BrowserContext, Page, sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+logger = logging.getLogger("fb-lead-bot")
+
+
+_GROUP_EXCLUDED_SLUGS = {"feed", "discover", "create", "joins", "notifications", "search"}
+_ENGLISH_MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+
+def estimate_post_age_minutes(post_time: str, now: datetime | None = None) -> float:
+    """Ước lượng độ tuổi bài viết theo phút (càng nhỏ càng mới đăng) để ưu tiên comment bài mới nhất."""
+    raw = (post_time or "").strip().lower()
+    if not raw:
+        return float("inf")
+
+    ref = now or datetime.now()
+    normalized = re.sub(r"\s+", " ", raw)
+
+    if any(tok in normalized for tok in ("vừa xong", "just now", "vài giây", "few seconds")):
+        return 0.5
+
+    sec_match = re.search(r"(\d+)\s*(?:giây|secs?|seconds?)\b|^(\d+)\s*s$", normalized)
+    if sec_match:
+        val = int(sec_match.group(1) or sec_match.group(2))
+        return max(0.1, val / 60.0)
+
+    min_match = re.search(r"(\d+)\s*(?:phút|mins?|minutes?)\b|^(\d+)\s*m$", normalized)
+    if min_match:
+        val = int(min_match.group(1) or min_match.group(2))
+        return float(val)
+
+    hr_match = re.search(r"(\d+)\s*(?:giờ|hrs?|hours?)\b|^(\d+)\s*h$", normalized)
+    if hr_match:
+        val = int(hr_match.group(1) or hr_match.group(2))
+        return float(val * 60)
+
+    time_match = re.search(r"\b(\d{1,2}):(\d{2})\b", normalized)
+
+    if "hôm nay" in normalized or "today" in normalized:
+        if time_match:
+            hh, mm = int(time_match.group(1)), int(time_match.group(2))
+            try:
+                dt = ref.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                return max(0.0, (ref - dt).total_seconds() / 60.0)
+            except ValueError:
+                pass
+        return 360.0
+
+    if "hôm qua" in normalized or "yesterday" in normalized:
+        if time_match:
+            hh, mm = int(time_match.group(1)), int(time_match.group(2))
+            try:
+                dt = (ref - timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+                return max(0.0, (ref - dt).total_seconds() / 60.0)
+            except ValueError:
+                pass
+        return 1440.0
+
+    day_match = re.search(r"(\d+)\s*(?:ngày|days?)\b|^(\d+)\s*d$", normalized)
+    if day_match:
+        val = int(day_match.group(1) or day_match.group(2))
+        return float(val * 1440)
+
+    def _calendar_age_minutes(year: int, month: int, day: int, has_year: bool) -> float:
+        try:
+            post_date = datetime(year, month, day).date()
+        except ValueError:
+            return float("inf")
+        ref_date = ref.date()
+        if not has_year and post_date > ref_date:
+            try:
+                post_date = datetime(year - 1, month, day).date()
+            except ValueError:
+                return float("inf")
+        hh, mm = (int(time_match.group(1)), int(time_match.group(2))) if time_match else (12, 0)
+        try:
+            post_dt = datetime(post_date.year, post_date.month, post_date.day, hh, mm)
+        except ValueError:
+            post_dt = datetime(post_date.year, post_date.month, post_date.day, 12, 0)
+        return max(0.0, (ref - post_dt).total_seconds() / 60.0)
+
+    vi_date_match = re.search(r"(\d{1,2})\s*(?:tháng|thg)\s*(\d{1,2})(?:[,\s]+(\d{4}))?", normalized)
+    if vi_date_match:
+        day = int(vi_date_match.group(1))
+        month = int(vi_date_match.group(2))
+        year = int(vi_date_match.group(3)) if vi_date_match.group(3) else ref.year
+        return _calendar_age_minutes(year, month, day, has_year=bool(vi_date_match.group(3)))
+
+    slash_match = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", normalized)
+    if slash_match:
+        day = int(slash_match.group(1))
+        month = int(slash_match.group(2))
+        raw_year = slash_match.group(3)
+        year = (2000 + int(raw_year)) if (raw_year and len(raw_year) == 2) else (int(raw_year) if raw_year else ref.year)
+        return _calendar_age_minutes(year, month, day, has_year=bool(raw_year))
+
+    en_match_1 = re.search(r"\b([a-z]+)\s+(\d{1,2})(?:[,\s]+(\d{4}))?\b", normalized)
+    if en_match_1 and en_match_1.group(1) in _ENGLISH_MONTHS:
+        month = _ENGLISH_MONTHS[en_match_1.group(1)]
+        day = int(en_match_1.group(2))
+        year = int(en_match_1.group(3)) if en_match_1.group(3) else ref.year
+        return _calendar_age_minutes(year, month, day, has_year=bool(en_match_1.group(3)))
+
+    en_match_2 = re.search(r"\b(\d{1,2})\s+([a-z]+)(?:[,\s]+(\d{4}))?\b", normalized)
+    if en_match_2 and en_match_2.group(2) in _ENGLISH_MONTHS:
+        day = int(en_match_2.group(1))
+        month = _ENGLISH_MONTHS[en_match_2.group(2)]
+        year = int(en_match_2.group(3)) if en_match_2.group(3) else ref.year
+        return _calendar_age_minutes(year, month, day, has_year=bool(en_match_2.group(3)))
+
+    return float("inf")
+
+
+def is_post_within_days(post_time: str, max_days: int = 2, now: datetime | None = None) -> bool:
+    """Kiểm tra thời gian đăng bài có nằm trong giới hạn `max_days` ngày gần đây không."""
+    raw = (post_time or "").strip().lower()
+    if not raw:
+        return False
+
+    ref = now or datetime.now()
+    normalized = re.sub(r"\s+", " ", raw)
+
+    # Thời gian rất gần (vài giây, phút, giờ, hôm nay)
+    if any(
+        token in normalized
+        for token in ("vừa xong", "just now", "hôm nay", "today", "giây", "sec", "phút", "min", "giờ", "hr", "hrs")
+    ):
+        return True
+
+    # Dạng viết tắt tiếng Anh: 5m, 12h, 2d, 1w
+    short_match = re.fullmatch(r"(\d+)\s*([smhdwy])", normalized)
+    if short_match:
+        val = int(short_match.group(1))
+        unit = short_match.group(2)
+        if unit in ("s", "m", "h"):
+            return True
+        if unit == "d":
+            return val <= max_days
+        return False
+
+    if "hôm qua" in normalized or "yesterday" in normalized:
+        return max_days >= 1
+
+    # Dạng "N ngày" / "N day(s)"
+    day_match = re.search(r"(\d+)\s*(?:ngày|days?)\b", normalized)
+    if day_match:
+        return int(day_match.group(1)) <= max_days
+
+    # Các mốc tương đối lớn hơn ngày: tuần, tháng, năm
+    if re.search(r"\b(?:tuần|weeks?|năm|years?)\b", normalized):
+        return False
+    if re.search(r"^\d+\s*(?:tháng|months?)(?:\s+(?:trước|ago))?$", normalized):
+        return False
+
+    # Ngày tuyệt đối tiếng Việt: "28 tháng 11 lúc 14:30", "28 thg 11, 2026"
+    vi_date_match = re.search(r"(\d{1,2})\s*(?:tháng|thg)\s*(\d{1,2})(?:[,\s]+(\d{4}))?", normalized)
+    if vi_date_match:
+        day = int(vi_date_match.group(1))
+        month = int(vi_date_match.group(2))
+        year = int(vi_date_match.group(3)) if vi_date_match.group(3) else ref.year
+        return _check_calendar_date(year, month, day, ref, max_days, has_year=bool(vi_date_match.group(3)))
+
+    # Ngày dạng dd/mm hoặc dd/mm/yyyy
+    slash_match = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", normalized)
+    if slash_match:
+        day = int(slash_match.group(1))
+        month = int(slash_match.group(2))
+        raw_year = slash_match.group(3)
+        year = (2000 + int(raw_year)) if (raw_year and len(raw_year) == 2) else (int(raw_year) if raw_year else ref.year)
+        return _check_calendar_date(year, month, day, ref, max_days, has_year=bool(raw_year))
+
+    # Ngày tuyệt đối tiếng Anh: "November 28", "28 Nov 2026"
+    en_match_1 = re.search(r"\b([a-z]+)\s+(\d{1,2})(?:[,\s]+(\d{4}))?\b", normalized)
+    if en_match_1 and en_match_1.group(1) in _ENGLISH_MONTHS:
+        month = _ENGLISH_MONTHS[en_match_1.group(1)]
+        day = int(en_match_1.group(2))
+        year = int(en_match_1.group(3)) if en_match_1.group(3) else ref.year
+        return _check_calendar_date(year, month, day, ref, max_days, has_year=bool(en_match_1.group(3)))
+
+    en_match_2 = re.search(r"\b(\d{1,2})\s+([a-z]+)(?:[,\s]+(\d{4}))?\b", normalized)
+    if en_match_2 and en_match_2.group(2) in _ENGLISH_MONTHS:
+        day = int(en_match_2.group(1))
+        month = _ENGLISH_MONTHS[en_match_2.group(2)]
+        year = int(en_match_2.group(3)) if en_match_2.group(3) else ref.year
+        return _check_calendar_date(year, month, day, ref, max_days, has_year=bool(en_match_2.group(3)))
+
+    return False
+
+
+def _check_calendar_date(
+    year: int, month: int, day: int, ref: datetime, max_days: int, has_year: bool
+) -> bool:
+    try:
+        post_date = datetime(year, month, day).date()
+    except ValueError:
+        return False
+    ref_date = ref.date()
+    if not has_year and post_date > ref_date:
+        try:
+            post_date = datetime(year - 1, month, day).date()
+        except ValueError:
+            return False
+    delta_days = (ref_date - post_date).days
+    return 0 <= delta_days <= max_days
 
 
 @dataclass
@@ -104,46 +322,59 @@ class FacebookBrowser:
             return False
         return True
 
-    def search_groups_by_keyword(self, keyword: str, max_groups: int = 5) -> list[str]:
-        """Tìm kiếm danh sách URL Group Facebook theo từ khóa."""
+    def search_groups_by_keyword(self, keyword: str, max_groups: int = 25) -> list[str]:
+        """Tìm kiếm danh sách URL Group Facebook theo từ khóa (tối đa `max_groups` group)."""
         assert self.page is not None
         search_url = f"https://www.facebook.com/search/groups/?q={quote_plus(keyword)}"
         self.page.goto(search_url, wait_until="domcontentloaded")
         human_sleep(3.0, 5.0)
         self._snap()
 
-        for _ in range(2):
-            self.page.mouse.wheel(0, random.randint(500, 900))
-            human_sleep(1.2, 2.5)
-            self._snap()
-
-        raw_links = self.page.evaluate(
-            """() => {
-                const anchors = Array.from(document.querySelectorAll('a[href*="/groups/"]'));
-                return anchors.map(a => a.href.split('?')[0]);
-            }"""
-        )
-
-        excluded = {"feed", "discover", "create", "joins", "notifications", "search"}
         found: list[str] = []
         seen: set[str] = set()
-        for href in raw_links:
-            m = re.match(r"^https?://(?:www\.)?facebook\.com/groups/([^/]+)/?$", href)
-            if not m:
-                continue
-            slug = m.group(1).lower()
-            if slug in excluded:
-                continue
-            clean_url = f"https://www.facebook.com/groups/{m.group(1)}"
-            if clean_url not in seen:
-                seen.add(clean_url)
-                found.append(clean_url)
-            if len(found) >= max_groups:
+        no_new_rounds = 0
+        max_scrolls = max(6, (max_groups // 3) + 2)
+
+        for scroll_idx in range(max_scrolls + 1):
+            raw_links = self.page.evaluate(
+                """() => {
+                    const anchors = Array.from(document.querySelectorAll('a[href*="/groups/"]'));
+                    return anchors.map(a => a.href.split('?')[0]);
+                }"""
+            )
+            added = 0
+            for href in raw_links:
+                m = re.match(r"^https?://(?:www\.)?facebook\.com/groups/([^/]+)/?$", href)
+                if not m:
+                    continue
+                slug = m.group(1).lower()
+                if slug in _GROUP_EXCLUDED_SLUGS:
+                    continue
+                clean_url = f"https://www.facebook.com/groups/{m.group(1)}"
+                if clean_url not in seen:
+                    seen.add(clean_url)
+                    found.append(clean_url)
+                    added += 1
+                if len(found) >= max_groups:
+                    return found
+
+            if scroll_idx >= max_scrolls:
                 break
+
+            no_new_rounds = 0 if added > 0 else no_new_rounds + 1
+            if no_new_rounds >= 3:
+                break
+
+            self.page.mouse.wheel(0, random.randint(650, 1050))
+            human_sleep(1.5, 2.8)
+            self._snap()
+
         return found
 
-    def scrape_group_posts(self, group_url: str, max_posts: int = 8) -> list[ScrapedPost]:
-        """Mở Group (ưu tiên bài mới nhất) và trích xuất danh sách bài viết."""
+    def scrape_group_posts(
+        self, group_url: str, max_posts: int = 8, max_age_days: int = 2
+    ) -> list[ScrapedPost]:
+        """Mở Group (ưu tiên bài mới nhất) và trích xuất các bài viết trong `max_age_days` ngày gần nhất."""
         assert self.page is not None
         separator = "&" if "?" in group_url else "?"
         target_url = f"{group_url}{separator}sorting_setting=CHRONOLOGICAL"
@@ -251,7 +482,7 @@ class FacebookBrowser:
                 }
                 return results;
             }""",
-            max_posts,
+            max_posts * 2,
         )
 
         seen: set[str] = set()
@@ -261,30 +492,136 @@ class FacebookBrowser:
             if url in seen:
                 continue
             seen.add(url)
+            post_time = item.get("post_time", "")
+            if max_age_days >= 0 and not is_post_within_days(post_time, max_days=max_age_days):
+                continue
             posts.append(
                 ScrapedPost(
                     post_url=url,
                     author_name=item["author_name"],
                     author_profile_url=item["author_profile_url"],
                     content=item["content"],
-                    post_time=item.get("post_time", ""),
+                    post_time=post_time,
                 )
             )
+            if len(posts) >= max_posts:
+                break
         return posts
 
+    def _try_join_group(self) -> bool:
+        """Tìm và bấm nút Tham gia group nếu tài khoản chưa tham gia."""
+        assert self.page is not None
+        join_pattern = re.compile(r"^(Tham gia( nhóm)?|Join( group)?)$", re.I)
+        candidates = [
+            self.page.get_by_role("button", name=join_pattern).first,
+            self.page.locator(
+                'div[role="button"]:text-is("Tham gia"), '
+                'div[role="button"]:text-is("Tham gia nhóm"), '
+                'div[role="button"]:text-is("Join group"), '
+                'div[role="button"]:text-is("Join")'
+            ).first,
+        ]
+        for btn in candidates:
+            try:
+                if btn.is_visible(timeout=1500):
+                    btn_text = (btn.inner_text() or "").strip()
+                    if not btn_text or len(btn_text) > 25 or any(
+                        skip in btn_text.lower()
+                        for skip in ("đã tham gia", "joined", "hủy", "cancel", "ẩn danh", "anonymous")
+                    ):
+                        continue
+                    btn.scroll_into_view_if_needed()
+                    btn.click()
+                    logger.info("Đã bấm nút '%s' để tham gia group tại %s", btn_text, self.page.url)
+                    human_sleep(2.0, 3.5)
+                    self._snap()
+                    # Nếu hiện popup câu hỏi duyệt thành viên, đóng nhẹ để tránh kẹt luồng
+                    question_dialog = self.page.locator(
+                        'div[role="dialog"]:has-text("Trả lời câu hỏi"), '
+                        'div[role="dialog"]:has-text("Answer questions")'
+                    ).first
+                    if question_dialog.is_visible(timeout=1500):
+                        logger.info("Group yêu cầu trả lời câu hỏi duyệt thành viên, đóng popup chờ duyệt.")
+                        self.page.keyboard.press("Escape")
+                        human_sleep(0.8, 1.5)
+                    else:
+                        # Tải lại trang để mở ô bình luận nếu group duyệt tự động
+                        self.page.reload(wait_until="domcontentloaded")
+                        human_sleep(2.0, 3.5)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _find_comment_box(self, timeout_ms: int = 5000) -> Locator | None:
+        """Tìm ô nhập bình luận chính của bài viết (ưu tiên tránh ô trả lời comment con)."""
+        assert self.page is not None
+        primary = self.page.locator(
+            'div[role="textbox"][aria-label*="Viết bình luận" i], '
+            'div[role="textbox"][aria-label*="Bình luận dưới tên" i], '
+            'div[role="textbox"][aria-label*="Write a comment" i], '
+            'div[role="textbox"][aria-label*="Comment as" i]'
+        ).first
+        try:
+            primary.wait_for(state="visible", timeout=timeout_ms)
+            return primary
+        except PlaywrightTimeoutError:
+            pass
+
+        # Thử bấm nút "Bình luận" hoặc cuộn xuống để kích hoạt ô bình luận
+        try:
+            comment_btn = self.page.locator(
+                'div[role="button"][aria-label*="Bình luận" i], '
+                'div[role="button"][aria-label*="Leave a comment" i], '
+                'div[role="button"][aria-label*="Comment" i]'
+            ).first
+            if comment_btn.is_visible(timeout=1500):
+                comment_btn.click()
+                human_sleep(1.0, 2.0)
+            else:
+                self.page.mouse.wheel(0, 600)
+                human_sleep(1.0, 2.0)
+        except Exception:
+            pass
+
+        try:
+            primary.wait_for(state="visible", timeout=3000)
+            return primary
+        except PlaywrightTimeoutError:
+            pass
+
+        fallback = self.page.locator(
+            'div[role="textbox"][aria-label*="bình luận" i], '
+            'div[role="textbox"][aria-label*="comment" i]'
+        ).first
+        try:
+            fallback.wait_for(state="visible", timeout=2000)
+            return fallback
+        except PlaywrightTimeoutError:
+            return None
+
     def comment_on_post(self, post_url: str, comment_text: str) -> bool:
-        """Mở bài viết và gửi bình luận."""
+        """Mở bài viết và gửi bình luận (tự bấm Tham gia group nếu chưa tham gia)."""
         assert self.page is not None
         try:
             self.page.goto(post_url, wait_until="domcontentloaded")
             human_sleep(2.5, 4.5)
             self._snap()
 
-            comment_box = self.page.locator(
-                'div[role="textbox"][aria-label*="bình luận" i], '
-                'div[role="textbox"][aria-label*="comment" i]'
-            ).first
-            comment_box.wait_for(state="visible", timeout=10000)
+            comment_box = self._find_comment_box(timeout_ms=5000)
+            if comment_box is None:
+                if self._try_join_group():
+                    comment_box = self._find_comment_box(timeout_ms=5000)
+
+            if comment_box is None:
+                logger.warning(
+                    "Không tìm thấy ô bình luận tại %s (có thể chưa được duyệt vào group hoặc bài viết khóa bình luận).",
+                    post_url,
+                )
+                self._snap()
+                return False
+
+            comment_box.scroll_into_view_if_needed()
             comment_box.click()
             human_sleep(0.8, 1.5)
 
@@ -295,7 +632,128 @@ class FacebookBrowser:
             human_sleep(3.0, 5.0)
             self._snap()
             return True
-        except PlaywrightTimeoutError:
+        except PlaywrightTimeoutError as exc:
+            logger.warning("Timeout khi bình luận bài %s: %s", post_url, exc)
+            self._snap()
+            return False
+
+    def _submit_post_dialog(self, content: str, image_paths: list[str] | None = None) -> bool:
+        """Điền nội dung, đính kèm ảnh (nếu có) và bấm Đăng trong hộp thoại tạo bài viết."""
+        assert self.page is not None
+        dialog = self.page.locator('div[role="dialog"]').last
+        dialog.wait_for(state="visible", timeout=10000)
+
+        textbox = dialog.locator('div[role="textbox"][contenteditable="true"]').first
+        textbox.wait_for(state="visible", timeout=8000)
+        textbox.click()
+        human_sleep(0.8, 1.5)
+        human_type(self.page, content)
+        human_sleep(1.0, 2.0)
+
+        valid_images = [p.strip() for p in (image_paths or []) if p.strip() and Path(p.strip()).is_file()]
+        if valid_images:
+            try:
+                file_input = dialog.locator('input[type="file"]').first
+                file_input.set_input_files(valid_images)
+                human_sleep(2.5, 4.5)
+            except Exception as exc:
+                logger.warning("Không thể đính kèm ảnh khi đăng bài: %s", exc)
+
+        self._snap()
+        post_btn_pattern = re.compile(r"^(Đăng|Post|Gửi|Submit)$", re.I)
+        post_btn = dialog.get_by_role("button", name=post_btn_pattern).last
+        post_btn.wait_for(state="visible", timeout=8000)
+        post_btn.click()
+        human_sleep(4.0, 6.0)
+        self._snap()
+        return True
+
+    def publish_to_profile(self, content: str, image_paths: list[str] | None = None) -> bool:
+        """Tự động đăng bài lên trang cá nhân Facebook."""
+        assert self.page is not None
+        try:
+            self.page.goto("https://www.facebook.com/me", wait_until="domcontentloaded")
+            human_sleep(2.5, 4.0)
+            self._snap()
+
+            triggers = [
+                self.page.locator('div[role="button"]:has-text("Bạn đang nghĩ gì")').first,
+                self.page.locator('div[role="button"]:has-text("What\'s on your mind")').first,
+                self.page.locator('span:has-text("Bạn đang nghĩ gì")').first,
+                self.page.locator('span:has-text("What\'s on your mind")').first,
+            ]
+            clicked = False
+            for trig in triggers:
+                try:
+                    if trig.is_visible(timeout=2500):
+                        trig.scroll_into_view_if_needed()
+                        trig.click()
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+
+            if not clicked:
+                logger.warning("Không tìm thấy khung tạo bài viết trên trang cá nhân.")
+                return False
+
+            human_sleep(1.5, 2.5)
+            ok = self._submit_post_dialog(content, image_paths=image_paths)
+            if ok:
+                logger.info("Đã đăng bài lên trang cá nhân thành công.")
+            return ok
+        except PlaywrightTimeoutError as exc:
+            logger.warning("Timeout khi đăng bài lên trang cá nhân: %s", exc)
+            self._snap()
+            return False
+
+    def publish_to_group(
+        self, group_url: str, content: str, image_paths: list[str] | None = None
+    ) -> bool:
+        """Tự động đăng bài vào một Group Facebook."""
+        assert self.page is not None
+        try:
+            self.page.goto(group_url, wait_until="domcontentloaded")
+            human_sleep(2.5, 4.0)
+            self._snap()
+
+            triggers = [
+                self.page.locator('div[role="button"]:has-text("Bạn viết gì đi")').first,
+                self.page.locator('div[role="button"]:has-text("Write something")').first,
+                self.page.locator('div[role="button"]:has-text("Tạo bài viết")').first,
+                self.page.locator('div[role="button"]:has-text("Create post")').first,
+                self.page.locator('span:has-text("Bạn viết gì đi")').first,
+                self.page.locator('span:has-text("Write something")').first,
+            ]
+
+            def _click_composer() -> bool:
+                for trig in triggers:
+                    try:
+                        if trig.is_visible(timeout=2000):
+                            trig.scroll_into_view_if_needed()
+                            trig.click()
+                            return True
+                    except Exception:
+                        continue
+                return False
+
+            if not _click_composer():
+                if self._try_join_group():
+                    _click_composer()
+
+            if not self.page.locator('div[role="dialog"]').last.is_visible(timeout=2000):
+                if not _click_composer():
+                    logger.warning("Không tìm thấy khung đăng bài tại group %s (có thể chưa được duyệt vào nhóm).", group_url)
+                    self._snap()
+                    return False
+
+            human_sleep(1.5, 2.5)
+            ok = self._submit_post_dialog(content, image_paths=image_paths)
+            if ok:
+                logger.info("Đã đăng bài vào group %s thành công.", group_url)
+            return ok
+        except PlaywrightTimeoutError as exc:
+            logger.warning("Timeout khi đăng bài vào group %s: %s", group_url, exc)
             self._snap()
             return False
 

@@ -1,8 +1,23 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: fb-lead-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fb_lead_bot
+      POSTGRES_USER: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
   fb-lead-bot:
     build: .
     container_name: fb-lead-bot
     restart: unless-stopped
+    depends_on:
+      - postgres
     env_file:
       - .env
     volumes:
