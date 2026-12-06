@@ -19,6 +19,23 @@ logging.basicConfig(
 logger = logging.getLogger("fb-lead-bot")
 
 
+def run_export_cookies_mode() -> None:
+    """Xuất cookie Facebook từ profile cục bộ ra chuỗi base64 (FB_COOKIES_B64) để dán lên Render."""
+    settings = load_settings()
+    with FacebookBrowser(
+        profile_dir=settings.browser_profile_dir,
+        headless=True,
+        proxy_server=settings.proxy_server,
+    ) as fb:
+        if not fb.ensure_logged_in():
+            logger.error("Profile cục bộ chưa đăng nhập Facebook! Hãy chạy `python -m src.main --login` trước.")
+            return
+        b64 = fb.export_facebook_cookies_b64()
+        print("\n=== Copy dòng dưới đây dán vào Render -> Environment -> FB_COOKIES_B64 ===")
+        print(b64)
+        print("=== Tuyệt đối KHÔNG commit chuỗi này lên GitHub ===\n")
+
+
 def run_login_mode() -> None:
     """Mở trình duyệt có giao diện để người dùng đăng nhập Facebook lần đầu và lưu cookie."""
     settings = load_settings()
@@ -433,10 +450,17 @@ def main() -> None:
         action="store_true",
         help="Chạy đúng 1 chu kỳ (quét -> chọn 1 bài điểm cao nhất -> comment) rồi dừng hẳn.",
     )
+    parser.add_argument(
+        "--export-cookies",
+        action="store_true",
+        help="Xuất cookie Facebook từ profile cục bộ thành chuỗi FB_COOKIES_B64 để cấu hình trên Render.",
+    )
     args = parser.parse_args()
 
     if args.login:
         run_login_mode()
+    elif args.export_cookies:
+        run_export_cookies_mode()
     elif args.publish_once:
         run_publish_once()
     elif args.once:

@@ -1,5 +1,7 @@
 """Module tự động hóa trình duyệt Facebook bằng Playwright."""
 
+import base64
+import json
 import logging
 import os
 import random
@@ -301,9 +303,80 @@ class FacebookBrowser:
             launch_kwargs["proxy"] = {"server": self.proxy_server}
 
         self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
+        self._inject_cookies_from_env()
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(20000)
         return self
+
+    def _inject_cookies_from_env(self) -> None:
+        """Tự động nạp cookie Facebook từ biến môi trường FB_COOKIES_B64 hoặc FB_COOKIES_JSON (dùng cho Render/Docker)."""
+        if self.context is None:
+            return
+        raw_b64 = os.getenv("FB_COOKIES_B64", "").strip()
+        raw_json = os.getenv("FB_COOKIES_JSON", "").strip()
+        if not raw_b64 and not raw_json:
+            return
+
+        try:
+            if raw_b64:
+                decoded = base64.b64decode(raw_b64).decode("utf-8")
+                cookies = json.loads(decoded)
+            else:
+                cookies = json.loads(raw_json)
+            if not isinstance(cookies, list):
+                logger.warning("FB_COOKIES phải là một mảng JSON các cookie.")
+                return
+
+            normalized: list[dict] = []
+            same_site_map = {
+                "strict": "Strict",
+                "lax": "Lax",
+                "none": "None",
+                "no_restriction": "None",
+                "unspecified": "Lax",
+            }
+            for c in cookies:
+                if not isinstance(c, dict):
+                    continue
+                name = str(c.get("name") or "").strip()
+                value = str(c.get("value") or "")
+                domain = str(c.get("domain") or ".facebook.com").strip()
+                if not name:
+                    continue
+                item: dict = {
+                    "name": name,
+                    "value": value,
+                    "domain": domain,
+                    "path": str(c.get("path") or "/"),
+                    "httpOnly": bool(c.get("httpOnly", False)),
+                    "secure": bool(c.get("secure", True)),
+                }
+                exp = c.get("expires") if c.get("expires") is not None else c.get("expirationDate")
+                if exp is not None:
+                    try:
+                        exp_num = float(exp)
+                        if exp_num > 0:
+                            item["expires"] = exp_num
+                    except (TypeError, ValueError):
+                        pass
+                raw_ss = str(c.get("sameSite") or "").strip().lower()
+                if raw_ss in same_site_map:
+                    item["sameSite"] = same_site_map[raw_ss]
+                normalized.append(item)
+
+            if normalized:
+                self.context.add_cookies(normalized)
+                logger.info("Đã nạp %d cookie Facebook từ biến môi trường.", len(normalized))
+        except Exception as exc:
+            logger.warning("Không thể nạp cookie Facebook từ biến môi trường: %s", exc)
+
+    def export_facebook_cookies_b64(self) -> str:
+        """Xuất toàn bộ cookie facebook.com từ profile hiện tại ra chuỗi base64 để dán vào Render."""
+        assert self.context is not None
+        cookies = self.context.cookies(["https://www.facebook.com", "https://mbasic.facebook.com"])
+        fb_cookies = [c for c in cookies if "facebook.com" in str(c.get("domain") or "")]
+        payload = json.dumps(fb_cookies, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return base64.b64encode(payload).decode("ascii")
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self.context:
