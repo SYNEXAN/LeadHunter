@@ -117,6 +117,32 @@ class LeadDatabase:
             )
 
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    name TEXT,
+                    avatar_url TEXT,
+                    password_hash TEXT,
+                    google_sub TEXT,
+                    provider TEXT NOT NULL DEFAULT 'local',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+            conn.execute(
                 "ALTER TABLE posts ADD COLUMN IF NOT EXISTS complexity_score INTEGER NOT NULL DEFAULT 3"
             )
             conn.execute(
@@ -137,6 +163,9 @@ class LeadDatabase:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_conversations_comment_id ON conversations(comment_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)"
             )
 
     def is_post_seen(self, post_url: str) -> bool:
@@ -719,3 +748,84 @@ class LeadDatabase:
                 (limit,),
             ).fetchall()
         return [str(r["group_url"]) for r in rows]
+
+    # ---------- Quản lý tài khoản & phiên đăng nhập Web UI ----------
+
+    def get_user_by_email(self, email: str) -> dict | None:
+        normalized = email.strip().lower()
+        if not normalized:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, email, name, avatar_url, password_hash, google_sub, provider, created_at FROM users WHERE email = %s",
+                (normalized,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_local_user(self, email: str, name: str, password_hash: str) -> dict:
+        normalized = email.strip().lower()
+        now_iso = datetime.utcnow().isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO users (email, name, password_hash, provider, created_at, updated_at)
+                VALUES (%s, %s, %s, 'local', %s, %s)
+                RETURNING id, email, name, avatar_url, provider, created_at
+                """,
+                (normalized, name.strip() or normalized.split("@")[0], password_hash, now_iso, now_iso),
+            ).fetchone()
+        return dict(row)
+
+    def upsert_google_user(self, email: str, name: str, avatar_url: str, google_sub: str) -> dict:
+        normalized = email.strip().lower()
+        now_iso = datetime.utcnow().isoformat()
+        display_name = name.strip() or normalized.split("@")[0]
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO users (email, name, avatar_url, google_sub, provider, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, 'google', %s, %s)
+                ON CONFLICT (email) DO UPDATE SET
+                    name = COALESCE(NULLIF(EXCLUDED.name, ''), users.name),
+                    avatar_url = COALESCE(NULLIF(EXCLUDED.avatar_url, ''), users.avatar_url),
+                    google_sub = COALESCE(NULLIF(EXCLUDED.google_sub, ''), users.google_sub),
+                    provider = CASE WHEN users.password_hash IS NOT NULL THEN 'both' ELSE 'google' END,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING id, email, name, avatar_url, provider, created_at
+                """,
+                (normalized, display_name, avatar_url or "", google_sub or "", now_iso, now_iso),
+            ).fetchone()
+        return dict(row)
+
+    def create_session(self, user_id: int, token: str, ttl_days: int = 7) -> None:
+        now = datetime.utcnow()
+        expires_at = (now + timedelta(days=ttl_days)).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (%s, %s, %s, %s)",
+                (token, user_id, expires_at, now.isoformat()),
+            )
+            # Dọn các session đã hết hạn
+            conn.execute("DELETE FROM sessions WHERE expires_at < %s", (now.isoformat(),))
+
+    def get_session_user(self, token: str) -> dict | None:
+        if not token:
+            return None
+        now_iso = datetime.utcnow().isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.email, u.name, u.avatar_url, u.provider
+                FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token = %s AND s.expires_at >= %s
+                """,
+                (token, now_iso),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, token: str) -> None:
+        if not token:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token = %s", (token,))

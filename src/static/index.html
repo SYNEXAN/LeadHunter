@@ -377,6 +377,11 @@
         <p>Quản lý tiến trình quét group, theo dõi log live &amp; chỉnh rule AI báo giá</p>
       </div>
       <div class="controls">
+        <span id="user-pill" class="badge" style="display:none; gap:8px; padding:5px 10px;">
+          <img id="user-avatar" alt="" style="width:20px; height:20px; border-radius:50%; display:none; object-fit:cover;" />
+          <span id="user-label"></span>
+        </span>
+        <button id="btn-logout" class="btn-ghost" type="button" onclick="logout()" style="display:none;" title="Đăng xuất">Đăng xuất</button>
         <button id="btn-theme" class="btn-ghost" type="button" onclick="toggleTheme()" title="Chuyển chế độ sáng/tối">☀️ Sáng</button>
         <span id="status-badge" class="badge stopped">
           <span class="dot"></span>
@@ -1347,7 +1352,41 @@
       updateThemeButton();
     }
 
+    async function fetchCurrentUser() {
+      try {
+        const res = await fetch("/api/auth/me");
+        const data = await res.json();
+        if (data.auth_required && !data.authenticated) {
+          window.location.href = "/login";
+          return;
+        }
+        if (data.user) {
+          const pill = document.getElementById("user-pill");
+          const label = document.getElementById("user-label");
+          const avatar = document.getElementById("user-avatar");
+          const logoutBtn = document.getElementById("btn-logout");
+          label.textContent = data.user.name || data.user.email || "";
+          label.title = data.user.email || "";
+          if (data.user.avatar_url) {
+            avatar.src = data.user.avatar_url;
+            avatar.style.display = "inline-block";
+          }
+          pill.style.display = "inline-flex";
+          logoutBtn.style.display = "inline-flex";
+        }
+      } catch (_) {}
+    }
+
+    async function logout() {
+      try {
+        await fetch("/api/auth/logout", { method: "POST" });
+      } finally {
+        window.location.href = "/login";
+      }
+    }
+
     updateThemeButton();
+    fetchCurrentUser();
     fetchStatus();
     fetchLogs();
     fetchScreen();

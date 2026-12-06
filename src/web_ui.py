@@ -1,19 +1,25 @@
 """Giao diện web quản lý Facebook Lead Bot: điều khiển tiến trình, xem log live và chỉnh rule/cài đặt."""
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from datetime import date
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from dotenv import dotenv_values
 from src.ai_agent import GeminiLeadAgent
@@ -22,10 +28,13 @@ from src.db import LeadDatabase
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+STATIC_LOGIN = Path(__file__).resolve().parent / "static" / "login.html"
 LOG_FILE = PROJECT_ROOT / "data" / "bot.log"
 SCREEN_FILE = PROJECT_ROOT / "data" / "playwright_screen.jpg"
 GENERATED_IMAGES_DIR = PROJECT_ROOT / "data" / "generated_images"
 ENV_FILE = PROJECT_ROOT / ".env"
+SESSION_COOKIE_NAME = "leadhunter_session"
+OAUTH_STATE_COOKIE_NAME = "leadhunter_oauth_state"
 
 EDITABLE_ENV_KEYS = [
     "GEMINI_API_KEY",
@@ -166,9 +175,99 @@ def _get_pricing_rules_path() -> Path:
     return path if path.is_absolute() else (PROJECT_ROOT / path)
 
 
-def _get_database_url() -> str:
+def _env_str(key: str, default: str = "") -> str:
     env_vals = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
-    return (env_vals.get("DATABASE_URL") or "postgresql://postgres@127.0.0.1:5432/fb_lead_bot").strip()
+    val = os.getenv(key)
+    if val is None:
+        val = env_vals.get(key)
+    return str(val if val is not None else default).strip()
+
+
+def _get_database_url() -> str:
+    return _env_str("DATABASE_URL", "postgresql://postgres@127.0.0.1:5432/fb_lead_bot")
+
+
+def _is_auth_required() -> bool:
+    return _env_str("AUTH_REQUIRED", "true").lower() not in ("0", "false", "no")
+
+
+def _get_allowed_emails() -> set[str]:
+    raw = _env_str("ALLOWED_EMAILS", "")
+    return {
+        e.strip().lower()
+        for e in raw.replace("\n", ",").split(",")
+        if e.strip()
+    }
+
+
+def _is_email_allowed(email: str) -> bool:
+    allowed = _get_allowed_emails()
+    if not allowed:
+        return True
+    return email.strip().lower() in allowed
+
+
+def _google_oauth_config() -> tuple[str, str]:
+    return _env_str("GOOGLE_CLIENT_ID", ""), _env_str("GOOGLE_CLIENT_SECRET", "")
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000)
+    return f"pbkdf2_sha256$200000${salt}${dk.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    try:
+        algo, iters_str, salt, expected_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt.encode("utf-8"),
+            int(iters_str),
+        )
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except Exception:
+        return False
+
+
+def _exchange_google_code(
+    code: str,
+    client_id: str,
+    client_secret: str,
+    redirect_uri: str,
+) -> dict:
+    token_data = urlencode({
+        "code": code,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }).encode("utf-8")
+    token_req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=token_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(token_req, timeout=15) as resp:
+        token_json = json.loads(resp.read().decode("utf-8"))
+
+    access_token = token_json.get("access_token")
+    if not access_token:
+        raise RuntimeError("Không lấy được access_token từ Google.")
+
+    userinfo_req = urllib.request.Request(
+        "https://www.googleapis.com/oauth2/v3/userinfo",
+        headers={"Authorization": f"Bearer {access_token}"},
+        method="GET",
+    )
+    with urllib.request.urlopen(userinfo_req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _mask_secret(value: str) -> str:
@@ -256,13 +355,86 @@ class BotRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
 
-    def _send_json(self, payload: dict | list, status: int = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        payload: dict | list,
+        status: int = HTTPStatus.OK,
+        cookies: list[str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        for cookie_val in cookies or []:
+            self.send_header("Set-Cookie", cookie_val)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_redirect(self, location: str, cookies: list[str] | None = None) -> None:
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", location)
+        for cookie_val in cookies or []:
+            self.send_header("Set-Cookie", cookie_val)
+        self.end_headers()
+
+    def _is_https(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _get_base_url(self) -> str:
+        proto = "https" if self._is_https() else "http"
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "localhost:8080").split(",")[0].strip()
+        return f"{proto}://{host}"
+
+    def _get_google_redirect_uri(self) -> str:
+        custom = _env_str("GOOGLE_REDIRECT_URI", "")
+        if custom:
+            return custom
+        return f"{self._get_base_url()}/auth/google/callback"
+
+    def _get_cookie(self, name: str) -> str:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return ""
+        c = SimpleCookie()
+        try:
+            c.load(raw)
+        except Exception:
+            return ""
+        morsel = c.get(name)
+        return morsel.value if morsel else ""
+
+    def _make_cookie(self, name: str, value: str, max_age: int) -> str:
+        parts = [f"{name}={value}", "Path=/", "HttpOnly", "SameSite=Lax", f"Max-Age={max_age}"]
+        if self._is_https():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _get_current_user(self) -> dict | None:
+        token = self._get_cookie(SESSION_COOKIE_NAME)
+        if not token:
+            return None
+        try:
+            db = LeadDatabase(_get_database_url())
+            user = db.get_session_user(token)
+        except Exception:
+            return None
+        if not user:
+            return None
+        if not _is_email_allowed(user.get("email", "")):
+            return None
+        return user
+
+    def _require_auth_api(self) -> bool:
+        if not _is_auth_required():
+            return True
+        if self._get_current_user() is None:
+            self._send_json(
+                {"ok": False, "error": "unauthorized", "message": "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."},
+                status=HTTPStatus.UNAUTHORIZED,
+            )
+            return False
+        return True
 
     def _read_json_body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
@@ -273,7 +445,114 @@ class BotRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        if path == "/health":
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/auth/me":
+            user = self._get_current_user()
+            client_id, client_secret = _google_oauth_config()
+            self._send_json({
+                "ok": True,
+                "authenticated": (user is not None) or (not _is_auth_required()),
+                "auth_required": _is_auth_required(),
+                "google_enabled": bool(client_id and client_secret),
+                "allowed_emails_configured": bool(_get_allowed_emails()),
+                "user": user,
+            })
+            return
+
+        if path == "/login":
+            if (not _is_auth_required()) or (self._get_current_user() is not None):
+                self._send_redirect("/")
+                return
+            if not STATIC_LOGIN.exists():
+                self.send_error(HTTPStatus.NOT_FOUND, "Missing login.html")
+                return
+            html = STATIC_LOGIN.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if path == "/auth/google":
+            client_id, client_secret = _google_oauth_config()
+            if not client_id or not client_secret:
+                msg = quote("Chưa cấu hình GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET trên server.")
+                self._send_redirect(f"/login?error={msg}")
+                return
+            state = secrets.token_urlsafe(24)
+            params = urlencode({
+                "client_id": client_id,
+                "redirect_uri": self._get_google_redirect_uri(),
+                "response_type": "code",
+                "scope": "openid email profile",
+                "state": state,
+                "prompt": "select_account",
+            })
+            state_cookie = self._make_cookie(OAUTH_STATE_COOKIE_NAME, state, max_age=600)
+            self._send_redirect(f"https://accounts.google.com/o/oauth2/v2/auth?{params}", cookies=[state_cookie])
+            return
+
+        if path == "/auth/google/callback":
+            qs = parse_qs(parsed.query)
+            err = (qs.get("error") or [""])[0].strip()
+            if err:
+                msg = quote(f"Đăng nhập Google bị hủy hoặc lỗi: {err}")
+                self._send_redirect(f"/login?error={msg}")
+                return
+            code = (qs.get("code") or [""])[0].strip()
+            state = (qs.get("state") or [""])[0].strip()
+            expected_state = self._get_cookie(OAUTH_STATE_COOKIE_NAME)
+            clear_state = self._make_cookie(OAUTH_STATE_COOKIE_NAME, "", max_age=0)
+            if not code or not state or not expected_state or not hmac.compare_digest(state, expected_state):
+                msg = quote("Phiên xác thực Google không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.")
+                self._send_redirect(f"/login?error={msg}", cookies=[clear_state])
+                return
+
+            client_id, client_secret = _google_oauth_config()
+            try:
+                userinfo = _exchange_google_code(
+                    code=code,
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    redirect_uri=self._get_google_redirect_uri(),
+                )
+            except Exception as exc:
+                msg = quote(f"Lỗi xác thực với Google: {exc}")
+                self._send_redirect(f"/login?error={msg}", cookies=[clear_state])
+                return
+
+            email = str(userinfo.get("email") or "").strip().lower()
+            email_verified = bool(userinfo.get("email_verified", False))
+            if not email or not email_verified:
+                msg = quote("Tài khoản Google chưa xác minh email.")
+                self._send_redirect(f"/login?error={msg}", cookies=[clear_state])
+                return
+            if not _is_email_allowed(email):
+                msg = quote(f"Email {email} chưa nằm trong danh sách ALLOWED_EMAILS được phép truy cập.")
+                self._send_redirect(f"/login?error={msg}", cookies=[clear_state])
+                return
+
+            db = LeadDatabase(_get_database_url())
+            user = db.upsert_google_user(
+                email=email,
+                name=str(userinfo.get("name") or ""),
+                avatar_url=str(userinfo.get("picture") or ""),
+                google_sub=str(userinfo.get("sub") or ""),
+            )
+            session_token = secrets.token_urlsafe(32)
+            db.create_session(user_id=int(user["id"]), token=session_token, ttl_days=7)
+            session_cookie = self._make_cookie(SESSION_COOKIE_NAME, session_token, max_age=7 * 86400)
+            self._send_redirect("/", cookies=[clear_state, session_cookie])
+            return
+
         if path == "/" or path == "/index.html":
+            if _is_auth_required() and self._get_current_user() is None:
+                self._send_redirect("/login")
+                return
             if not STATIC_INDEX.exists():
                 self.send_error(HTTPStatus.NOT_FOUND, "Missing index.html")
                 return
@@ -283,6 +562,9 @@ class BotRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(html)))
             self.end_headers()
             self.wfile.write(html)
+            return
+
+        if path.startswith("/api/") and not self._require_auth_api():
             return
 
         if path == "/api/bot/status":
@@ -377,6 +659,73 @@ class BotRequestHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         try:
+            if path == "/api/auth/register":
+                data = self._read_json_body()
+                email = str(data.get("email") or "").strip().lower()
+                name = str(data.get("name") or "").strip()
+                password = str(data.get("password") or "")
+                if not email or "@" not in email:
+                    self._send_json({"ok": False, "message": "Email không hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if len(password) < 6:
+                    self._send_json({"ok": False, "message": "Mật khẩu cần ít nhất 6 ký tự."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if not _is_email_allowed(email):
+                    self._send_json(
+                        {"ok": False, "message": f"Email {email} không nằm trong danh sách ALLOWED_EMAILS được phép đăng ký."},
+                        status=HTTPStatus.FORBIDDEN,
+                    )
+                    return
+                db = LeadDatabase(_get_database_url())
+                if db.get_user_by_email(email) is not None:
+                    self._send_json({"ok": False, "message": "Email này đã được đăng ký. Hãy chuyển sang đăng nhập."}, status=HTTPStatus.CONFLICT)
+                    return
+                user = db.create_local_user(email=email, name=name, password_hash=_hash_password(password))
+                token = secrets.token_urlsafe(32)
+                db.create_session(user_id=int(user["id"]), token=token, ttl_days=7)
+                cookie = self._make_cookie(SESSION_COOKIE_NAME, token, max_age=7 * 86400)
+                self._send_json({"ok": True, "user": user}, cookies=[cookie])
+                return
+
+            if path == "/api/auth/login":
+                data = self._read_json_body()
+                email = str(data.get("email") or "").strip().lower()
+                password = str(data.get("password") or "")
+                if not email or not password:
+                    self._send_json({"ok": False, "message": "Vui lòng nhập đầy đủ email và mật khẩu."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if not _is_email_allowed(email):
+                    self._send_json(
+                        {"ok": False, "message": f"Email {email} không nằm trong danh sách ALLOWED_EMAILS được phép truy cập."},
+                        status=HTTPStatus.FORBIDDEN,
+                    )
+                    return
+                db = LeadDatabase(_get_database_url())
+                user = db.get_user_by_email(email)
+                if not user or not user.get("password_hash") or not _verify_password(password, user["password_hash"]):
+                    self._send_json({"ok": False, "message": "Email hoặc mật khẩu không đúng (hoặc tài khoản này chỉ đăng nhập bằng Google)."}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                token = secrets.token_urlsafe(32)
+                db.create_session(user_id=int(user["id"]), token=token, ttl_days=7)
+                cookie = self._make_cookie(SESSION_COOKIE_NAME, token, max_age=7 * 86400)
+                safe_user = {k: user[k] for k in ("id", "email", "name", "avatar_url", "provider")}
+                self._send_json({"ok": True, "user": safe_user}, cookies=[cookie])
+                return
+
+            if path == "/api/auth/logout":
+                token = self._get_cookie(SESSION_COOKIE_NAME)
+                if token:
+                    try:
+                        LeadDatabase(_get_database_url()).delete_session(token)
+                    except Exception:
+                        pass
+                clear_cookie = self._make_cookie(SESSION_COOKIE_NAME, "", max_age=0)
+                self._send_json({"ok": True}, cookies=[clear_cookie])
+                return
+
+            if path.startswith("/api/") and not self._require_auth_api():
+                return
+
             if path == "/api/bot/start":
                 self._send_json(BOT_MANAGER.start())
                 return

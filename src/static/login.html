@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeadHunter — Đăng nhập &amp; Đăng ký</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fb_lead_bot_theme");
+        var theme = saved === "light" || saved === "dark"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-2: #192233;
+      --surface-input: #06090f;
+      --border: #253147;
+      --text: #e6edf7;
+      --muted: #8fa1bd;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --red-text: #fca5a5;
+      --red-border: rgba(239, 68, 68, 0.35);
+      --google-bg: #ffffff;
+      --google-text: #1f2937;
+      --google-hover: #f3f4f6;
+      --shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+    }
+    [data-theme="light"] {
+      --bg: #f4f6fa;
+      --panel: #ffffff;
+      --panel-2: #eef2f7;
+      --surface-input: #f8fafc;
+      --border: #d7e0ec;
+      --text: #0f172a;
+      --muted: #52627a;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --red-bg: rgba(220, 38, 38, 0.08);
+      --red-text: #b91c1c;
+      --red-border: rgba(220, 38, 38, 0.25);
+      --google-bg: #ffffff;
+      --google-text: #0f172a;
+      --google-hover: #f8fafc;
+      --shadow: 0 20px 50px rgba(15, 23, 42, 0.1);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 26px;
+      box-shadow: var(--shadow);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .theme-btn {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--panel-2);
+      padding: 4px;
+      border-radius: 10px;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 14px;
+      font-weight: 600;
+      padding: 9px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      background: var(--panel);
+      color: var(--text);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+    }
+    .alert {
+      display: none;
+      margin-bottom: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.45;
+      background: var(--red-bg);
+      color: var(--red-text);
+      border: 1px solid var(--red-border);
+    }
+    .alert.show { display: block; }
+    .google-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--google-bg);
+      color: var(--google-text);
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    .google-btn:hover { background: var(--google-hover); }
+    .google-btn.disabled {
+      opacity: 0.55;
+      pointer-events: none;
+    }
+    .google-hint {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+      display: none;
+    }
+    .google-hint.show { display: block; }
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 18px 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .divider::before, .divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+    .field {
+      margin-bottom: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .field input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-input);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    .field input:focus {
+      border-color: var(--accent);
+    }
+    .submit-btn {
+      width: 100%;
+      padding: 11px 14px;
+      border: none;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .submit-btn:hover { background: var(--accent-hover); }
+    .submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .footer-note {
+      margin-top: 16px;
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="auth-card">
+    <div class="brand">
+      <div>
+        <h1>LeadHunter</h1>
+        <p>Đăng nhập để quản lý Facebook Lead Bot</p>
+      </div>
+      <button id="btn-theme" class="theme-btn" type="button" onclick="toggleTheme()">☀️ Sáng</button>
+    </div>
+
+    <div class="tabs">
+      <button id="tab-login" class="tab-btn active" type="button" onclick="switchMode('login')">Đăng nhập</button>
+      <button id="tab-register" class="tab-btn" type="button" onclick="switchMode('register')">Đăng ký</button>
+    </div>
+
+    <div id="alert-box" class="alert"></div>
+
+    <a id="btn-google" class="google-btn" href="/auth/google">
+      <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+        <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+        <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+        <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+        <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+      </svg>
+      <span id="google-btn-label">Tiếp tục với Google</span>
+    </a>
+    <div id="google-hint" class="google-hint">
+      Chưa cấu hình <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code> trên Render.
+    </div>
+
+    <div class="divider">hoặc dùng Email &amp; Mật khẩu</div>
+
+    <form id="auth-form" onsubmit="submitForm(event)">
+      <div id="field-name" class="field" style="display:none;">
+        <label for="input-name">Tên hiển thị</label>
+        <input id="input-name" type="text" placeholder="Nguyễn Văn A" autocomplete="name" />
+      </div>
+      <div class="field">
+        <label for="input-email">Email</label>
+        <input id="input-email" type="email" required placeholder="ban@gmail.com" autocomplete="email" />
+      </div>
+      <div class="field">
+        <label for="input-password">Mật khẩu</label>
+        <input id="input-password" type="password" required minlength="6" placeholder="Ít nhất 6 ký tự" autocomplete="current-password" />
+      </div>
+      <button id="btn-submit" class="submit-btn" type="submit">Đăng nhập</button>
+    </form>
+
+    <div class="footer-note" id="footer-note">
+      Chỉ các email được cấp quyền (<code>ALLOWED_EMAILS</code>) mới có thể truy cập.
+    </div>
+  </div>
+
+  <script>
+    let mode = "login";
+
+    function showError(msg) {
+      const box = document.getElementById("alert-box");
+      if (!msg) {
+        box.textContent = "";
+        box.classList.remove("show");
+        return;
+      }
+      box.textContent = msg;
+      box.classList.add("show");
+    }
+
+    function switchMode(next) {
+      mode = next;
+      showError("");
+      document.getElementById("tab-login").classList.toggle("active", mode === "login");
+      document.getElementById("tab-register").classList.toggle("active", mode === "register");
+      document.getElementById("field-name").style.display = mode === "register" ? "block" : "none";
+      document.getElementById("btn-submit").textContent = mode === "register" ? "Tạo tài khoản" : "Đăng nhập";
+      document.getElementById("google-btn-label").textContent =
+        mode === "register" ? "Đăng ký nhanh với Google" : "Tiếp tục với Google";
+      document.getElementById("input-password").autocomplete =
+        mode === "register" ? "new-password" : "current-password";
+    }
+
+    async function submitForm(e) {
+      e.preventDefault();
+      showError("");
+      const btn = document.getElementById("btn-submit");
+      btn.disabled = true;
+      try {
+        const endpoint = mode === "register" ? "/api/auth/register" : "/api/auth/login";
+        const payload = {
+          email: document.getElementById("input-email").value.trim(),
+          password: document.getElementById("input-password").value,
+        };
+        if (mode === "register") {
+          payload.name = document.getElementById("input-name").value.trim();
+        }
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showError(data.message || "Không thể xác thực. Vui lòng thử lại.");
+          return;
+        }
+        window.location.href = "/";
+      } catch (err) {
+        showError("Lỗi kết nối tới server: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function updateThemeButton() {
+      const btn = document.getElementById("btn-theme");
+      const current = document.documentElement.getAttribute("data-theme") || "dark";
+      btn.textContent = current === "light" ? "🌙 Tối" : "☀️ Sáng";
+    }
+
+    function toggleTheme() {
+      const current = document.documentElement.getAttribute("data-theme") || "dark";
+      const next = current === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("fb_lead_bot_theme", next); } catch (_) {}
+      updateThemeButton();
+    }
+
+    async function initAuthPage() {
+      updateThemeButton();
+      const params = new URLSearchParams(window.location.search);
+      const err = params.get("error");
+      if (err) showError(err);
+
+      try {
+        const res = await fetch("/api/auth/me");
+        const data = await res.json();
+        if (data.authenticated) {
+          window.location.href = "/";
+          return;
+        }
+        if (!data.google_enabled) {
+          document.getElementById("btn-google").classList.add("disabled");
+          document.getElementById("google-hint").classList.add("show");
+        }
+      } catch (_) {}
+    }
+
+    initAuthPage();
+  </script>
+</body>
+</html>
