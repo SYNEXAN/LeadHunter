@@ -297,6 +297,12 @@ class FacebookBrowser:
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--mute-audio",
+                "--no-first-run",
             ],
         }
         if self.proxy_server:
@@ -304,8 +310,16 @@ class FacebookBrowser:
 
         self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
         self._inject_cookies_from_env()
+        # Chặn tải video/audio/font nặng để tăng tốc tải Facebook và giảm RAM trên Render Free
+        self.context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("media", "font")
+            else route.continue_(),
+        )
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
-        self.page.set_default_timeout(20000)
+        self.page.set_default_timeout(30000)
+        self.page.set_default_navigation_timeout(60000)
         return self
 
     def _inject_cookies_from_env(self) -> None:
@@ -385,13 +399,34 @@ class FacebookBrowser:
             self._pw.stop()
 
     def ensure_logged_in(self) -> bool:
-        """Kiểm tra trạng thái đăng nhập Facebook."""
+        """Kiểm tra trạng thái đăng nhập Facebook (tăng timeout & thử lại cho server yếu như Render Free)."""
         assert self.page is not None
-        self.page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
+        last_err: Exception | None = None
+        for attempt in range(1, 3):
+            try:
+                self.page.goto(
+                    "https://www.facebook.com/",
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+                last_err = None
+                break
+            except PlaywrightTimeoutError as exc:
+                last_err = exc
+                logger.warning("Tải trang chủ Facebook bị chậm (lần %d/2): %s", attempt, exc)
+                human_sleep(2.0, 4.0)
+        if last_err is not None:
+            raise last_err
+
         human_sleep(2.5, 4.5)
         self._snap()
 
+        current_url = (self.page.url or "").lower()
+        if "checkpoint" in current_url or "login" in current_url:
+            logger.warning("Facebook chuyển hướng sang trang kiểm tra/đăng nhập: %s", self.page.url)
+            return False
         if self.page.locator('input[name="email"]').count() > 0:
+            logger.warning("Phát hiện ô nhập email đăng nhập tại URL: %s", self.page.url)
             return False
         return True
 
