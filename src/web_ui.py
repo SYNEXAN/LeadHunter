@@ -79,6 +79,18 @@ class BotProcessManager:
     def _cleanup_unlocked(self) -> None:
         if self._log_handle is not None:
             try:
+                rc = self._proc.poll() if self._proc is not None else None
+                if rc is not None:
+                    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+                    if rc in (-9, 137):
+                        self._log_handle.write(
+                            f"\n=== Tiến trình bot bị hệ thống tắt đột ngột lúc {now_str} (exit code {rc} — có thể vượt giới hạn RAM 512MB) ===\n"
+                        )
+                    else:
+                        self._log_handle.write(
+                            f"\n=== Tiến trình bot đã kết thúc lúc {now_str} (exit code {rc}) ===\n"
+                        )
+                    self._log_handle.flush()
                 self._log_handle.close()
             except OSError:
                 pass

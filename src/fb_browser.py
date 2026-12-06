@@ -291,7 +291,7 @@ class FacebookBrowser:
         launch_kwargs: dict = {
             "user_data_dir": str(self.profile_dir),
             "headless": self.headless,
-            "viewport": {"width": 1366, "height": 860},
+            "viewport": {"width": 1024, "height": 720} if self.headless else {"width": 1366, "height": 860},
             "locale": "vi-VN",
             "args": [
                 "--disable-blink-features=AutomationControlled",
@@ -303,6 +303,9 @@ class FacebookBrowser:
                 "--disable-sync",
                 "--mute-audio",
                 "--no-first-run",
+                "--renderer-process-limit=1",
+                "--js-flags=--max-old-space-size=160",
+                "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
             ],
         }
         if self.proxy_server:
@@ -310,11 +313,12 @@ class FacebookBrowser:
 
         self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
         self._inject_cookies_from_env()
-        # Chặn tải video/audio/font nặng để tăng tốc tải Facebook và giảm RAM trên Render Free
+        # Chặn tải ảnh/video/audio/font nặng khi chạy headless để tránh hết RAM 512MB trên Render Free
+        blocked_types = ("image", "media", "font") if self.headless else ("media", "font")
         self.context.route(
             "**/*",
             lambda route: route.abort()
-            if route.request.resource_type in ("media", "font")
+            if route.request.resource_type in blocked_types
             else route.continue_(),
         )
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
@@ -404,8 +408,9 @@ class FacebookBrowser:
         last_err: Exception | None = None
         for attempt in range(1, 3):
             try:
+                # Dùng trang /settings (nhẹ hơn News Feed rất nhiều) để kiểm tra đăng nhập, tránh tràn RAM 512MB
                 self.page.goto(
-                    "https://www.facebook.com/",
+                    "https://www.facebook.com/settings",
                     wait_until="domcontentloaded",
                     timeout=60000,
                 )
@@ -413,7 +418,7 @@ class FacebookBrowser:
                 break
             except PlaywrightTimeoutError as exc:
                 last_err = exc
-                logger.warning("Tải trang chủ Facebook bị chậm (lần %d/2): %s", attempt, exc)
+                logger.warning("Tải trang kiểm tra đăng nhập Facebook bị chậm (lần %d/2): %s", attempt, exc)
                 human_sleep(2.0, 4.0)
         if last_err is not None:
             raise last_err
