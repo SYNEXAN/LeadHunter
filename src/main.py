@@ -5,7 +5,7 @@ import json
 import logging
 import random
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from src.ai_agent import GeminiLeadAgent, LeadAnalysis
 from src.config import load_settings
 from src.db import LeadDatabase
@@ -143,8 +143,49 @@ def run_publish_once() -> None:
         logger.info("Hoàn tất lượt đăng bài: đã đăng thành công %d bài.", count)
 
 
-def run_bot_loop() -> None:
-    """Vòng lặp chính chạy 24/7: Quét Group -> Phân loại AI -> Comment -> Nhắn tin -> Trả lời Messenger."""
+def score_lead_candidate(
+    complexity_score: int,
+    post_time: str,
+    created_at_iso: str,
+    max_post_age_days: int,
+    now_utc: datetime,
+    now_local: datetime,
+) -> tuple[float, float, float, float]:
+    """Tính điểm ưu tiên cho 1 bài LEAD.
+
+    - Ưu tiên 1 (yêu cầu đơn giản): tối đa 2.5 điểm (complexity 1/5 -> 2.5đ, 5/5 -> 0đ).
+    - Ưu tiên 2 (mới đăng gần đây nhất): tối đa 0.5 điểm (giảm dần theo tuổi bài đăng).
+    Trả về: (total_score, simplicity_points, recency_points, effective_age_minutes).
+    """
+    clamped = max(1, min(5, int(complexity_score or 3)))
+    simplicity_points = ((5 - clamped) / 4.0) * 2.5
+
+    elapsed_since_scan_min = 0.0
+    if created_at_iso:
+        try:
+            created_dt = datetime.fromisoformat(created_at_iso)
+            elapsed_since_scan_min = max(0.0, (now_utc - created_dt).total_seconds() / 60.0)
+        except ValueError:
+            elapsed_since_scan_min = 0.0
+
+    scan_ref_local = now_local - timedelta(minutes=elapsed_since_scan_min)
+    age_at_scan = estimate_post_age_minutes(post_time or "", now=scan_ref_local)
+    max_age_minutes = max(1.0, float(max(1, max_post_age_days)) * 24.0 * 60.0)
+
+    if age_at_scan >= 999_999:
+        effective_age_minutes = max_age_minutes
+        recency_points = 0.0
+    else:
+        effective_age_minutes = max(0.0, float(age_at_scan) + elapsed_since_scan_min)
+        recency_ratio = max(0.0, 1.0 - (effective_age_minutes / max_age_minutes))
+        recency_points = recency_ratio * 0.5
+
+    total_score = simplicity_points + recency_points
+    return total_score, simplicity_points, recency_points, effective_age_minutes
+
+
+def run_single_cycle() -> bool:
+    """Chạy đúng 1 chu kỳ: mở trình duyệt -> quét group -> chấm điểm -> comment 1 bài -> đóng trình duyệt."""
     settings = load_settings()
     if not settings.gemini_api_keys:
         raise RuntimeError("Thiếu GEMINI_API_KEY hoặc GEMINI_API_KEYS trong file .env")
@@ -165,7 +206,7 @@ def run_bot_loop() -> None:
     ) as fb:
         if not fb.ensure_logged_in():
             logger.error("Chưa đăng nhập Facebook! Hãy chạy `python -m src.main --login` trước.")
-            return
+            return False
 
         logger.info(
             "Đăng nhập hợp lệ. Theo dõi %d group cố định và %d từ khóa tìm kiếm...",
@@ -173,180 +214,206 @@ def run_bot_loop() -> None:
             len(settings.group_search_keywords),
         )
 
-        while True:
-            try:
-                # 0a. Xử lý hàng đợi tự động đăng bài (nếu có)
-                process_publish_queue(fb, db)
+        # 0a. Xử lý hàng đợi tự động đăng bài (nếu có)
+        process_publish_queue(fb, db)
 
-                # 0b. Tổng hợp danh sách group: cố định + tự tìm theo từ khóa
-                target_groups: list[str] = list(settings.group_urls)
-                for kw in settings.group_search_keywords:
-                    logger.info("Đang tìm group theo từ khóa: '%s'", kw)
-                    found = fb.search_groups_by_keyword(kw, max_groups=settings.max_groups_per_keyword)
-                    logger.info("Tìm thấy %d group cho từ khóa '%s'", len(found), kw)
-                    for g in found:
-                        if g not in target_groups:
-                            target_groups.append(g)
-                    human_sleep(3.0, 6.0)
+        # 0b. Tổng hợp danh sách group: cố định + tự tìm theo từ khóa
+        target_groups: list[str] = list(settings.group_urls)
+        for kw in settings.group_search_keywords:
+            logger.info("Đang tìm group theo từ khóa: '%s'", kw)
+            found = fb.search_groups_by_keyword(kw, max_groups=settings.max_groups_per_keyword)
+            logger.info("Tìm thấy %d group cho từ khóa '%s'", len(found), kw)
+            for g in found:
+                if g not in target_groups:
+                    target_groups.append(g)
+            human_sleep(3.0, 6.0)
 
-                # 1. Quét hết các group trong vòng này, lưu DB và gom các LEAD ứng viên
-                lead_candidates: list[tuple[ScrapedPost, LeadAnalysis]] = []
-                for group_url in target_groups:
-                    logger.info("Đang quét group: %s", group_url)
-                    posts = fb.scrape_group_posts(
-                        group_url,
-                        max_posts=10,
-                        max_age_days=settings.max_post_age_days,
-                    )
-                    logger.info(
-                        "Tìm thấy %d bài viết hợp lệ (trong %d ngày gần nhất).",
-                        len(posts),
-                        settings.max_post_age_days,
-                    )
+        # 1. Quét hết các group trong vòng này:
+        #    - Bài đã quét trước đó (kể cả không phải Lead) -> bỏ qua luôn, không quét lại.
+        #    - Bài Lead mới -> lưu DB kèm độ phức tạp & nội dung comment nháp để so sánh cùng pool.
+        new_leads_count = 0
+        for group_url in target_groups:
+            logger.info("Đang quét group: %s", group_url)
+            posts = fb.scrape_group_posts(
+                group_url,
+                max_posts=10,
+                max_age_days=settings.max_post_age_days,
+            )
+            logger.info(
+                "Tìm thấy %d bài viết hợp lệ (trong %d ngày gần nhất).",
+                len(posts),
+                settings.max_post_age_days,
+            )
 
-                    for post in posts:
-                        if db.is_post_seen(post.post_url):
-                            continue
+            for post in posts:
+                if db.is_post_seen(post.post_url):
+                    continue
 
-                        analysis = agent.analyze_post(post.author_name, post.content)
-                        db.save_post(
-                            post_url=post.post_url,
-                            group_url=group_url,
-                            author_name=post.author_name,
-                            author_profile_url=post.author_profile_url,
-                            content=post.content,
-                            is_lead=analysis.is_lead,
-                            reason=analysis.reason,
-                            post_time=post.post_time,
-                        )
+                analysis = agent.analyze_post(post.author_name, post.content)
+                db.save_post(
+                    post_url=post.post_url,
+                    group_url=group_url,
+                    author_name=post.author_name,
+                    author_profile_url=post.author_profile_url,
+                    content=post.content,
+                    is_lead=analysis.is_lead,
+                    reason=analysis.reason,
+                    post_time=post.post_time,
+                    complexity_score=analysis.complexity_score,
+                    draft_comment_text=analysis.comment_text or "",
+                )
 
-                        if not analysis.is_lead:
-                            logger.info("Bỏ qua bài (%s): %s", post.post_url, analysis.reason)
-                            continue
+                if not analysis.is_lead:
+                    logger.info("Loại bài không phải Lead (%s): %s", post.post_url, analysis.reason)
+                    continue
 
-                        logger.info(
-                            "Phát hiện LEAD mới từ %s (độ phức tạp %d/5): %s",
+                new_leads_count += 1
+                logger.info(
+                    "Phát hiện LEAD mới từ %s (độ phức tạp %d/5): %s",
+                    post.author_name,
+                    analysis.complexity_score,
+                    analysis.reason,
+                )
+
+                # Nhắn tin mở đầu nếu chưa từng nhắn cho người này và chưa vượt giới hạn
+                _, dms_today = db.get_today_counts()
+                if (
+                    dms_today < settings.max_dms_per_day
+                    and analysis.dm_opening
+                    and not db.is_author_messaged(post.author_profile_url)
+                ):
+                    if fb.send_direct_message(post.author_profile_url, analysis.dm_opening):
+                        db.mark_dm_sent(post.post_url)
+                        db.append_message(
+                            post.author_profile_url,
                             post.author_name,
-                            analysis.complexity_score,
-                            analysis.reason,
+                            "assistant",
+                            analysis.dm_opening,
+                            post_url=post.post_url,
                         )
-                        if analysis.comment_text:
-                            lead_candidates.append((post, analysis))
+                        logger.info("Đã gửi DM mở đầu cho: %s", post.author_name)
+                    human_sleep(15, 35)
 
-                        # Nhắn tin mở đầu nếu chưa từng nhắn cho người này và chưa vượt giới hạn
-                        _, dms_today = db.get_today_counts()
-                        if (
-                            dms_today < settings.max_dms_per_day
-                            and analysis.dm_opening
-                            and not db.is_author_messaged(post.author_profile_url)
-                        ):
-                            if fb.send_direct_message(post.author_profile_url, analysis.dm_opening):
-                                db.mark_dm_sent(post.post_url)
-                                db.append_message(
-                                    post.author_profile_url,
-                                    post.author_name,
-                                    "assistant",
-                                    analysis.dm_opening,
-                                    post_url=post.post_url,
-                                )
-                                logger.info("Đã gửi DM mở đầu cho: %s", post.author_name)
-                            human_sleep(15, 35)
+        # 1b. Tổng hợp toàn bộ bài LEAD chưa comment trong 2 tiếng gần nhất (gồm cả bài cũ chưa comment + bài mới)
+        #     Chấm điểm (đơn giản tối đa 2.5đ + mới đăng tối đa 0.5đ) và chọn ĐÚNG 1 bài cao điểm nhất để comment.
+        pending_leads = db.get_pending_lead_candidates(max_age_hours=settings.lead_pool_max_hours)
+        if pending_leads:
+            now_utc = datetime.utcnow()
+            now_local = datetime.now()
+            scored_leads: list[tuple[float, float, float, float, dict]] = []
+            for lead in pending_leads:
+                total_score, simp_pts, rec_pts, age_min = score_lead_candidate(
+                    complexity_score=lead.get("complexity_score", 3),
+                    post_time=lead.get("post_time") or "",
+                    created_at_iso=lead.get("created_at") or "",
+                    max_post_age_days=settings.max_post_age_days,
+                    now_utc=now_utc,
+                    now_local=now_local,
+                )
+                scored_leads.append((total_score, simp_pts, rec_pts, age_min, lead))
 
-                # 1b. Sắp xếp các LEAD: ưu tiên bài vừa mới đăng trước, tiếp theo là yêu cầu ít/dễ làm
-                if lead_candidates:
-                    now_ref = datetime.now()
-                    lead_candidates.sort(
-                        key=lambda item: (
-                            estimate_post_age_minutes(item[0].post_time, now=now_ref),
-                            item[1].complexity_score,
-                            len(item[0].content or ""),
-                        )
+            scored_leads.sort(
+                key=lambda item: (
+                    item[0],                                # Tổng điểm cao nhất trước
+                    -(item[4].get("complexity_score") or 3), # Độ phức tạp thấp hơn
+                    -item[3],                               # Tuổi bài nhỏ hơn (mới đăng hơn)
+                    -len(item[4].get("content") or ""),     # Nội dung gọn hơn
+                ),
+                reverse=True,
+            )
+
+            logger.info(
+                "Pool LEAD chờ comment (trong %.1f giờ gần nhất): %d bài (mới quét: %d). Chọn 1 bài điểm cao nhất để comment.",
+                settings.lead_pool_max_hours,
+                len(scored_leads),
+                new_leads_count,
+            )
+
+            commented_this_cycle = False
+            for total_score, simp_pts, rec_pts, age_min, lead in scored_leads:
+                post_url = lead["post_url"]
+                draft_comment = (lead.get("draft_comment_text") or "").strip()
+                if not draft_comment:
+                    continue
+
+                if fb.comment_on_post(post_url, draft_comment):
+                    db.mark_commented(
+                        post_url,
+                        comment_text=draft_comment,
+                        comment_status="Đã gửi",
                     )
-                    comments_today, _ = db.get_today_counts()
-                    comments_in_window = db.get_recent_comments_count(hours=settings.comment_window_hours)
-                    remaining_today = max(0, settings.max_comments_per_day - comments_today)
-                    remaining_window = max(0, settings.max_comments_per_window - comments_in_window)
-                    max_to_comment = min(remaining_today, remaining_window)
-
+                    commented_this_cycle = True
                     logger.info(
-                        "Tổng hợp %d LEAD ứng viên. Đã sắp xếp ưu tiên bài mới đăng nhất -> yêu cầu ít nhất (còn %d/%d lượt trong %.1f giờ gần nhất, %d/%d lượt trong ngày).",
-                        len(lead_candidates),
-                        remaining_window,
-                        settings.max_comments_per_window,
-                        settings.comment_window_hours,
-                        comments_today,
-                        settings.max_comments_per_day,
+                        "Đã comment bài top 1 [tổng %.3fđ = đơn giản %.3fđ (%d/5) + mới nhất %.3fđ (~%d phút)]: %s",
+                        total_score,
+                        simp_pts,
+                        lead.get("complexity_score") or 3,
+                        rec_pts,
+                        int(age_min),
+                        post_url,
                     )
+                    break
+                logger.warning("Không comment được bài (%s), chuyển sang ứng viên điểm cao tiếp theo.", post_url)
 
-                    commented_in_round = 0
-                    for post, analysis in lead_candidates:
-                        if commented_in_round >= max_to_comment:
-                            break
+            if not commented_this_cycle:
+                logger.warning("Không có bài LEAD nào comment thành công trong vòng này.")
+        else:
+            logger.info(
+                "Chưa có bài LEAD nào chưa comment trong %.1f giờ gần nhất.",
+                settings.lead_pool_max_hours,
+            )
 
-                        last_commented = db.get_last_commented_at()
-                        if last_commented is not None:
-                            target_delay = random.randint(
-                                settings.comment_delay_min_sec,
-                                settings.comment_delay_max_sec,
-                            )
-                            elapsed = (datetime.now() - last_commented).total_seconds()
-                            remaining_wait = int(target_delay - elapsed)
-                            if remaining_wait > 0:
-                                logger.info(
-                                    "Giãn cách chống spam: chờ %d giây (~%d phút) trước khi comment bài tiếp theo...",
-                                    remaining_wait,
-                                    max(1, remaining_wait // 60),
-                                )
-                                time.sleep(remaining_wait)
+        # 2. Kiểm tra tin nhắn phản hồi trên Messenger để lấy yêu cầu & báo giá
+        def handle_reply(author_name: str, latest_msg: str) -> str | None:
+            profile_url = db.get_profile_by_name(author_name)
+            if not profile_url:
+                return None
+            last_recorded = db.get_last_recorded_message(profile_url)
+            if last_recorded == latest_msg:
+                # Tin nhắn cuối vẫn là tin đã xử lý (hoặc tin của chính bot)
+                return None
 
-                        if fb.comment_on_post(post.post_url, analysis.comment_text):
-                            db.mark_commented(
-                                post.post_url,
-                                comment_text=analysis.comment_text,
-                                comment_status="Đã gửi",
-                            )
-                            commented_in_round += 1
-                            logger.info(
-                                "Đã comment bài (đăng: %s, độ phức tạp %d/5): %s",
-                                post.post_time or "không rõ",
-                                analysis.complexity_score,
-                                post.post_url,
-                            )
-                        else:
-                            logger.warning("Không comment được bài (%s), chuyển sang ứng viên tiếp theo.", post.post_url)
+            history = db.get_conversation_history(profile_url)
+            db.append_message(profile_url, author_name, "user", latest_msg)
+            plan = agent.generate_messenger_reply(author_name, history, latest_msg)
+            if not plan.should_reply or not plan.reply_text:
+                return None
 
-                # 2. Kiểm tra tin nhắn phản hồi trên Messenger để lấy yêu cầu & báo giá
-                def handle_reply(author_name: str, latest_msg: str) -> str | None:
-                    profile_url = db.get_profile_by_name(author_name)
-                    if not profile_url:
-                        return None
-                    last_recorded = db.get_last_recorded_message(profile_url)
-                    if last_recorded == latest_msg:
-                        # Tin nhắn cuối vẫn là tin đã xử lý (hoặc tin của chính bot)
-                        return None
+            db.append_message(profile_url, author_name, "assistant", plan.reply_text)
+            logger.info("Đã trả lời Messenger cho %s", author_name)
+            return plan.reply_text
 
-                    history = db.get_conversation_history(profile_url)
-                    db.append_message(profile_url, author_name, "user", latest_msg)
-                    plan = agent.generate_messenger_reply(author_name, history, latest_msg)
-                    if not plan.should_reply or not plan.reply_text:
-                        return None
+        active_names = db.get_active_lead_names()
+        fb.check_and_reply_messenger(active_names, handle_reply)
 
-                    db.append_message(profile_url, author_name, "assistant", plan.reply_text)
-                    logger.info("Đã trả lời Messenger cho %s", author_name)
-                    return plan.reply_text
+        export_commented_posts_report(db, settings.report_path)
+        logger.info("Đã cập nhật báo cáo: %s", settings.report_path)
 
-                active_names = db.get_active_lead_names()
-                fb.check_and_reply_messenger(active_names, handle_reply)
+    logger.info("Đã hoàn tất chu kỳ và đóng trình duyệt để giải phóng tài nguyên.")
+    return True
 
-                export_commented_posts_report(db, settings.report_path)
-                logger.info("Đã cập nhật báo cáo: %s", settings.report_path)
 
-            except Exception as exc:
-                logger.exception("Lỗi trong vòng lặp chính: %s", exc)
+def run_bot_loop() -> None:
+    """Tự động chạy 1 chu kỳ mỗi 30 phút; sau khi comment xong sẽ đóng trình duyệt và chờ chu kỳ tiếp theo."""
+    while True:
+        settings = load_settings()
+        cycle_start = time.monotonic()
+        try:
+            ok = run_single_cycle()
+            if not ok:
+                return
+        except Exception as exc:
+            logger.exception("Lỗi trong chu kỳ chạy bot: %s", exc)
 
-            wait_sec = random.randint(settings.scan_interval_min_sec, settings.scan_interval_max_sec)
-            logger.info("Nghỉ %d giây trước vòng quét tiếp theo...", wait_sec)
-            time.sleep(wait_sec)
+        elapsed = int(time.monotonic() - cycle_start)
+        wait_sec = max(60, settings.cycle_interval_sec - elapsed)
+        logger.info(
+            "Đã dừng trình duyệt sau chu kỳ (%d giây). Tự khởi động lại sau %d giây (~%d phút)...",
+            elapsed,
+            wait_sec,
+            max(1, round(wait_sec / 60)),
+        )
+        time.sleep(wait_sec)
 
 
 def main() -> None:
@@ -361,12 +428,19 @@ def main() -> None:
         action="store_true",
         help="Đăng các bài đang chờ trong hàng đợi lên trang cá nhân/group rồi thoát.",
     )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Chạy đúng 1 chu kỳ (quét -> chọn 1 bài điểm cao nhất -> comment) rồi dừng hẳn.",
+    )
     args = parser.parse_args()
 
     if args.login:
         run_login_mode()
     elif args.publish_once:
         run_publish_once()
+    elif args.once:
+        run_single_cycle()
     else:
         run_bot_loop()
 

@@ -28,6 +28,8 @@ class Settings:
     comment_delay_max_sec: int
     scan_interval_min_sec: int
     scan_interval_max_sec: int
+    cycle_interval_sec: int
+    lead_pool_max_hours: float
     headless: bool
     browser_profile_dir: Path
     database_url: str
@@ -83,6 +85,8 @@ def load_settings() -> Settings:
         comment_delay_max_sec=int(os.getenv("COMMENT_DELAY_MAX_SEC", "3600")),
         scan_interval_min_sec=int(os.getenv("SCAN_INTERVAL_MIN_SEC", "600")),
         scan_interval_max_sec=int(os.getenv("SCAN_INTERVAL_MAX_SEC", "1200")),
+        cycle_interval_sec=int(os.getenv("CYCLE_INTERVAL_SEC", "1800")),
+        lead_pool_max_hours=float(os.getenv("LEAD_POOL_MAX_HOURS", "2")),
         headless=os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes"),
         browser_profile_dir=Path(os.getenv("BROWSER_PROFILE_DIR", "./data/browser_profile")),
         database_url=os.getenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:5432/fb_lead_bot").strip(),

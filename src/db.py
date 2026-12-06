@@ -29,6 +29,8 @@ class LeadDatabase:
                     content TEXT NOT NULL,
                     is_lead INTEGER NOT NULL DEFAULT 0,
                     reason TEXT,
+                    complexity_score INTEGER NOT NULL DEFAULT 3,
+                    draft_comment_text TEXT,
                     commented INTEGER NOT NULL DEFAULT 0,
                     dm_sent INTEGER NOT NULL DEFAULT 0,
                     post_time TEXT,
@@ -115,6 +117,12 @@ class LeadDatabase:
             )
 
             conn.execute(
+                "ALTER TABLE posts ADD COLUMN IF NOT EXISTS complexity_score INTEGER NOT NULL DEFAULT 3"
+            )
+            conn.execute(
+                "ALTER TABLE posts ADD COLUMN IF NOT EXISTS draft_comment_text TEXT"
+            )
+            conn.execute(
                 "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS post_url TEXT REFERENCES posts(post_url) ON DELETE SET NULL"
             )
             conn.execute(
@@ -160,6 +168,8 @@ class LeadDatabase:
         is_lead: bool,
         reason: str,
         post_time: str = "",
+        complexity_score: int = 3,
+        draft_comment_text: str = "",
     ) -> None:
         """Lưu thông tin bài viết sau khi AI phân loại."""
         with self._connect() as conn:
@@ -167,8 +177,9 @@ class LeadDatabase:
                 """
                 INSERT INTO posts (
                     post_url, group_url, author_name, author_profile_url,
-                    content, is_lead, reason, post_time, created_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    content, is_lead, reason, complexity_score, draft_comment_text,
+                    post_time, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (post_url) DO NOTHING
                 """,
                 (
@@ -179,10 +190,32 @@ class LeadDatabase:
                     content,
                     1 if is_lead else 0,
                     reason,
+                    int(complexity_score),
+                    draft_comment_text,
                     post_time,
                     datetime.utcnow().isoformat(),
                 ),
             )
+
+    def get_pending_lead_candidates(self, max_age_hours: float = 2.0) -> list[dict]:
+        """Lấy các bài LEAD chưa được comment trong khoảng `max_age_hours` giờ gần nhất để chấm điểm chọn bài."""
+        cutoff = (datetime.utcnow() - timedelta(hours=max_age_hours)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT post_url, group_url, author_name, author_profile_url,
+                       content, reason, complexity_score, draft_comment_text,
+                       post_time, created_at
+                FROM posts
+                WHERE is_lead = 1
+                  AND commented = 0
+                  AND COALESCE(draft_comment_text, '') <> ''
+                  AND created_at >= %s
+                ORDER BY created_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def mark_commented(
         self,
