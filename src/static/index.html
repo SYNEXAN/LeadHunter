@@ -446,7 +446,7 @@
           <div class="card-header">
             <div>
               <h2>Log tiến trình trực tiếp</h2>
-              <span class="muted">Cập nhật mỗi 1.5s từ <code>data/bot.log</code></span>
+              <span class="muted">Cập nhật mỗi 3.5s từ <code>data/bot.log</code> (tạm dừng khi ẩn tab)</span>
             </div>
             <div class="controls">
               <label class="muted" style="display:flex;align-items:center;gap:6px;">
@@ -745,11 +745,19 @@
       window.__toastTimer = setTimeout(() => { el.style.display = "none"; }, 3200);
     }
 
+    let currentTab = "logs";
+    let botIsRunning = false;
+
     function switchTab(name, btn) {
+      currentTab = name;
       document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
       document.getElementById("tab-" + name).classList.add("active");
       btn.classList.add("active");
+      if (name === "logs") {
+        fetchLogs();
+        if (botIsRunning && document.getElementById("auto-screen").checked) fetchScreen();
+      }
       if (name === "leads") fetchLeads();
       if (name === "publish") fetchPublish();
     }
@@ -771,6 +779,7 @@
       const btnStart = document.getElementById("btn-start");
       const btnStop = document.getElementById("btn-stop");
 
+      botIsRunning = !!data.running;
       if (data.running) {
         badge.className = "badge running";
         text.textContent = `Đang chạy (PID ${data.pid} • ${formatUptime(data.uptime_sec)})`;
@@ -1394,13 +1403,31 @@
     fetchSettings();
     fetchLeads();
     fetchPublish();
-    setInterval(fetchStatus, 2000);
-    setInterval(fetchLogs, 1500);
     setInterval(() => {
-      if (document.getElementById("auto-screen").checked) fetchScreen();
-    }, 1500);
-    setInterval(fetchLeads, 10000);
-    setInterval(fetchPublish, 8000);
+      if (!document.hidden) fetchStatus();
+    }, 5000);
+    setInterval(() => {
+      if (!document.hidden && currentTab === "logs") fetchLogs();
+    }, 3500);
+    setInterval(() => {
+      if (!document.hidden && currentTab === "logs" && botIsRunning && document.getElementById("auto-screen").checked) {
+        fetchScreen();
+      }
+    }, 4000);
+    setInterval(() => {
+      if (!document.hidden && currentTab === "leads") fetchLeads();
+    }, 20000);
+    setInterval(() => {
+      if (!document.hidden && currentTab === "publish") fetchPublish();
+    }, 15000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        fetchStatus();
+        if (currentTab === "logs") fetchLogs();
+        else if (currentTab === "leads") fetchLeads();
+        else if (currentTab === "publish") fetchPublish();
+      }
+    });
   </script>
 </body>
 </html>

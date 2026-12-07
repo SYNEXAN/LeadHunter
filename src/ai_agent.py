@@ -2,6 +2,8 @@
 
 import html
 import logging
+import textwrap
+import threading
 import time
 from pathlib import Path
 from google import genai
@@ -53,6 +55,20 @@ class LeadAnalysis(BaseModel):
             "bám sát nhu cầu trong bài viết và hỏi 1-2 câu đầu tiên để lấy yêu cầu. "
             "Để rỗng nếu is_lead=False."
         )
+    )
+
+
+class LeadAnalysisBatchItem(LeadAnalysis):
+    """Kết quả phân tích 1 bài viết trong chế độ batch (kèm chỉ số bài)."""
+
+    index: int = Field(description="Chỉ số (0-based) tương ứng với bài viết trong danh sách đầu vào.")
+
+
+class LeadAnalysisBatch(BaseModel):
+    """Danh sách kết quả phân tích nhiều bài viết trong 1 lần gọi Gemini."""
+
+    items: list[LeadAnalysisBatchItem] = Field(
+        description="Danh sách kết quả phân tích cho từng bài viết theo đúng index đầu vào."
     )
 
 
@@ -134,6 +150,7 @@ class GeminiLeadAgent:
             for k in self.api_keys
         ]
         # Lưu thời điểm hết cooldown cho từng cặp (key_idx, model_name)
+        self._cooldown_lock = threading.Lock()
         self._cooldown_until: dict[tuple[int, str], float] = {}
         self.pricing_rules_path = pricing_rules_path
         self.pricing_rules = self._load_pricing_rules(pricing_rules_path)
@@ -150,19 +167,20 @@ class GeminiLeadAgent:
 
         # Thử các cặp (key_idx, model) đang sẵn sàng (không trong cooldown)
         candidates: list[tuple[int, str]] = []
-        for k_idx in range(len(self.clients)):
-            for m_name in self.models:
-                if self._cooldown_until.get((k_idx, m_name), 0) <= now:
-                    candidates.append((k_idx, m_name))
+        with self._cooldown_lock:
+            for k_idx in range(len(self.clients)):
+                for m_name in self.models:
+                    if self._cooldown_until.get((k_idx, m_name), 0) <= now:
+                        candidates.append((k_idx, m_name))
 
-        # Nếu tất cả đang cooldown, thử lại toàn bộ theo thứ tự từ đầu
-        if not candidates:
-            self._cooldown_until.clear()
-            candidates = [
-                (k_idx, m_name)
-                for k_idx in range(len(self.clients))
-                for m_name in self.models
-            ]
+            # Nếu tất cả đang cooldown, thử lại toàn bộ theo thứ tự từ đầu
+            if not candidates:
+                self._cooldown_until.clear()
+                candidates = [
+                    (k_idx, m_name)
+                    for k_idx in range(len(self.clients))
+                    for m_name in self.models
+                ]
 
         for k_idx, m_name in candidates:
             client = self.clients[k_idx]
@@ -188,17 +206,20 @@ class GeminiLeadAgent:
 
                 if is_bad_key:
                     # Key hỏng/bị khóa -> cooldown toàn bộ model của key này 1 giờ
-                    for m in self.models:
-                        self._cooldown_until[(k_idx, m)] = time.time() + 3600
+                    with self._cooldown_lock:
+                        for m in self.models:
+                            self._cooldown_until[(k_idx, m)] = time.time() + 3600
                     logger.warning("API key #%d không hợp lệ (%s), chuyển sang API key khác...", k_idx + 1, code)
                     continue
                 if is_bad_model:
-                    self._cooldown_until[(k_idx, m_name)] = time.time() + 86400
+                    with self._cooldown_lock:
+                        self._cooldown_until[(k_idx, m_name)] = time.time() + 86400
                     logger.warning("Model '%s' không khả dụng (404), chuyển sang model/API khác...", m_name)
                     continue
                 if is_quota_or_busy:
                     # Hết token/RPD/RPM hoặc 503 -> nghỉ 15 phút rồi thử cặp tiếp theo
-                    self._cooldown_until[(k_idx, m_name)] = time.time() + 900
+                    with self._cooldown_lock:
+                        self._cooldown_until[(k_idx, m_name)] = time.time() + 900
                     logger.warning(
                         "API key #%d / model '%s' hết hạn mức hoặc quá tải (%s), tự động chuyển tiếp...",
                         k_idx + 1,
@@ -260,6 +281,90 @@ class GeminiLeadAgent:
             ),
         )
         return response.parsed
+
+    def analyze_posts_batch(
+        self,
+        posts: list[tuple[str, str]],
+        batch_size: int = 6,
+    ) -> list[LeadAnalysis]:
+        """Phân loại nhiều bài viết theo từng lô để giảm số lần gọi Gemini API và tăng tốc độ."""
+        if not posts:
+            return []
+        if len(posts) == 1:
+            return [self.analyze_post(posts[0][0], posts[0][1])]
+
+        results: list[LeadAnalysis | None] = [None] * len(posts)
+        rules = self._get_pricing_rules()
+
+        for start in range(0, len(posts), max(1, batch_size)):
+            chunk = posts[start : start + max(1, batch_size)]
+            if len(chunk) == 1:
+                results[start] = self.analyze_post(chunk[0][0], chunk[0][1])
+                continue
+
+            blocks = []
+            for local_idx, (author_name, post_content) in enumerate(chunk):
+                blocks.append(
+                    f"--- BÀI #{local_idx} ---\n"
+                    f"Tác giả: {author_name or 'Bạn'}\n"
+                    f"Nội dung:\n\"\"\"\n{(post_content or '')[:1500]}\n\"\"\""
+                )
+
+            prompt = (
+                f"Dưới đây là {len(chunk)} bài viết từ Group Facebook (đánh số index từ 0 đến {len(chunk) - 1}).\n"
+                "Hãy phân tích TỪNG bài và trả về đủ kết quả theo đúng index.\n\n"
+                "Phạm vi hợp lệ (is_lead=True) CHỈ gồm các nhu cầu:\n"
+                "1. Muốn làm web (Website, Web App, nâng cấp/sửa web).\n"
+                "2. Muốn làm app (Mobile App, ứng dụng phần mềm).\n"
+                "3. Làm báo cáo môn học (báo cáo đồ án, báo cáo thực tập/môn học CNTT).\n"
+                "4. Làm demo sản phẩm (demo đồ án, prototype, MVP sản phẩm).\n"
+                "Ngoài phạm vi hoặc không phải khách (is_lead=False): Ads, SEO thuần, thiết kế logo/banner/video, "
+                "tuyển dụng full-time, developer/agency tự rao bán dịch vụ, hỏi đáp lý thuyết chung chung.\n"
+                "Nếu is_lead=True: viết comment_text tự nhiên 1-2 câu (TUYỆT ĐỐI KHÔNG dùng 'nhắn tin', 'inbox', 'liên hệ', 'nhận làm', 'báo giá'; chỉ dùng 'ib'), "
+                "nhắc đúng 1 từ khóa cụ thể từ bài đăng + gợi ý giá trị (gửi demo/tư vấn luồng/xem sườn mẫu) + rủ ib nhẹ nhàng; "
+                "và viết dm_opening 2-3 câu tự nhiên.\n"
+                "Nếu is_lead=False: đặt complexity_score=5, comment_text='', dm_opening=''.\n\n"
+                + "\n\n".join(blocks)
+            )
+
+            try:
+                response = self._generate_with_fallback(
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=(
+                            "Bạn là chuyên viên tư vấn thiết kế website & phần mềm. "
+                            "Nhiệm vụ: lọc đúng khách hàng có nhu cầu thực cho từng bài viết và soạn lời chào tự nhiên.\n\n"
+                            f"Thông tin dịch vụ & bảng giá:\n{rules}"
+                        ),
+                        response_mime_type="application/json",
+                        response_schema=LeadAnalysisBatch,
+                        temperature=0.4,
+                    ),
+                )
+                parsed_batch: LeadAnalysisBatch = response.parsed
+                for item in (parsed_batch.items if parsed_batch else []):
+                    if 0 <= item.index < len(chunk):
+                        results[start + item.index] = LeadAnalysis(
+                            is_lead=item.is_lead,
+                            reason=item.reason,
+                            complexity_score=item.complexity_score,
+                            comment_text=item.comment_text,
+                            dm_opening=item.dm_opening,
+                        )
+            except Exception as exc:
+                logger.warning("Phân tích batch %d bài thất bại (%s), chuyển sang phân tích từng bài...", len(chunk), exc)
+
+            # Fallback cho các bài chưa có kết quả trong lô
+            for local_idx, (author_name, post_content) in enumerate(chunk):
+                if results[start + local_idx] is None:
+                    results[start + local_idx] = self.analyze_post(author_name, post_content)
+
+        return [
+            r
+            if r is not None
+            else LeadAnalysis(is_lead=False, reason="Không phân tích được", complexity_score=5, comment_text="", dm_opening="")
+            for r in results
+        ]
 
     def generate_messenger_reply(
         self, author_name: str, history: list[dict[str, str]], latest_user_msg: str
@@ -328,17 +433,17 @@ class GeminiLeadAgent:
         return response.parsed
 
     def generate_post_image(self, generated: GeneratedPost, output_dir: Path) -> Path:
-        """Sinh ảnh minh họa đi kèm bài viết (ưu tiên Gemini Image API, fallback sang banner HTML->PNG)."""
+        """Sinh ảnh minh họa đi kèm bài viết (ưu tiên Gemini Image API có cooldown, fallback sang Pillow banner)."""
         output_dir.mkdir(parents=True, exist_ok=True)
         out_path = output_dir / f"post_{int(time.time() * 1000)}.png"
 
-        image_models = [
-            "gemini-2.5-flash-image",
-            "gemini-3.1-flash-lite-image",
-            "gemini-3.1-flash-image",
-        ]
-        for client in self.clients:
+        image_models = ["gemini-2.5-flash-image"]
+        now = time.time()
+        for k_idx, client in enumerate(self.clients):
             for img_model in image_models:
+                with self._cooldown_lock:
+                    if self._cooldown_until.get((k_idx, img_model), 0) > now:
+                        continue
                 try:
                     resp = client.models.generate_content(
                         model=img_model,
@@ -356,6 +461,10 @@ class GeminiLeadAgent:
                                 logger.info("Đã sinh ảnh bằng Gemini (%s): %s", img_model, out_path.name)
                                 return out_path
                 except Exception as exc:
+                    msg = str(exc).lower()
+                    ttl = 86400 if ("404" in msg or "not found" in msg) else 900
+                    with self._cooldown_lock:
+                        self._cooldown_until[(k_idx, img_model)] = time.time() + ttl
                     logger.debug("Không thể sinh ảnh bằng %s (%s), thử fallback...", img_model, exc)
                     continue
 
@@ -364,8 +473,164 @@ class GeminiLeadAgent:
         return out_path
 
     @staticmethod
+    def _load_pil_font(size: int, bold: bool = False):
+        """Nạp font hỗ trợ tiếng Việt có sẵn trên Linux/Docker cho Pillow."""
+        from PIL import ImageFont
+
+        candidates = (
+            [
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+            if bold
+            else [
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ]
+        )
+        for font_path in candidates:
+            if Path(font_path).is_file():
+                try:
+                    return ImageFont.truetype(font_path, size=size)
+                except Exception:
+                    continue
+        return ImageFont.load_default()
+
+    @staticmethod
     def _render_banner_card(generated: GeneratedPost, out_path: Path) -> None:
-        """Render ảnh banner social media sắc nét bằng Playwright Chromium làm fallback ổn định."""
+        """Render ảnh banner 1200x900 siêu nhẹ bằng Pillow (không tốn RAM mở Chromium thứ 2)."""
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            GeminiLeadAgent._render_banner_card_playwright(generated, out_path)
+            return
+
+        palettes = {
+            "blue": ((15, 23, 42), (30, 58, 138), (59, 130, 246), (96, 165, 250)),
+            "emerald": ((6, 26, 21), (6, 95, 70), (16, 185, 129), (52, 211, 153)),
+            "purple": ((22, 13, 41), (76, 29, 149), (139, 92, 246), (167, 139, 250)),
+            "amber": ((31, 20, 7), (120, 53, 15), (245, 158, 11), (251, 191, 36)),
+        }
+        bg1, bg2, accent, accent_light = palettes.get(
+            (generated.accent_theme or "blue").lower(), palettes["blue"]
+        )
+
+        width, height = 1200, 900
+        img = Image.new("RGB", (width, height), bg1)
+        draw = ImageDraw.Draw(img, "RGBA")
+
+        # Nền gradient dọc nhẹ + lưới trang trí
+        for y in range(0, height, 4):
+            ratio = y / height
+            r = int(bg2[0] * (1 - ratio) + bg1[0] * ratio)
+            g = int(bg2[1] * (1 - ratio) + bg1[1] * ratio)
+            b = int(bg2[2] * (1 - ratio) + bg1[2] * ratio)
+            draw.rectangle([(0, y), (width, y + 4)], fill=(r, g, b))
+
+        for x in range(0, width, 48):
+            draw.line([(x, 0), (x, height)], fill=(255, 255, 255, 10), width=1)
+        for y in range(0, height, 48):
+            draw.line([(0, y), (width, y)], fill=(255, 255, 255, 10), width=1)
+
+        # Card trung tâm
+        draw.rounded_rectangle(
+            [(56, 56), (width - 56, height - 56)],
+            radius=32,
+            fill=(15, 23, 42, 200),
+            outline=(255, 255, 255, 40),
+            width=2,
+        )
+
+        font_badge = GeminiLeadAgent._load_pil_font(20, bold=True)
+        font_h1 = GeminiLeadAgent._load_pil_font(48, bold=True)
+        font_sub = GeminiLeadAgent._load_pil_font(26, bold=False)
+        font_bullet = GeminiLeadAgent._load_pil_font(25, bold=True)
+        font_cta = GeminiLeadAgent._load_pil_font(25, bold=True)
+        font_brand = GeminiLeadAgent._load_pil_font(21, bold=True)
+
+        badge = (generated.banner_badge or "GIẢI PHÁP CÔNG NGHỆ").upper()[:36]
+        headline = generated.banner_headline or "Giải pháp tối ưu cho nhu cầu của bạn"
+        subheadline = generated.banner_subheadline or "Nhanh chóng • Chuyên nghiệp • Đúng tiến độ"
+        cta = (generated.banner_cta or "Nhắn tin tư vấn ngay") + " ->"
+        bullets = [b.strip() for b in (generated.banner_bullets or [])[:3] if b and b.strip()]
+        if not bullets:
+            bullets = [
+                "Tư vấn giải pháp sát nhu cầu thực tế",
+                "Triển khai nhanh, hỗ trợ tận tình",
+                "Chi phí hợp lý, minh bạch rõ ràng",
+            ]
+
+        # Badge
+        left_x = 120
+        cur_y = 112
+        badge_bbox = draw.textbbox((0, 0), badge, font=font_badge)
+        bw = (badge_bbox[2] - badge_bbox[0]) + 44
+        bh = (badge_bbox[3] - badge_bbox[1]) + 22
+        draw.rounded_rectangle(
+            [(left_x, cur_y), (left_x + bw, cur_y + bh)],
+            radius=bh // 2,
+            fill=(255, 255, 255, 22),
+            outline=(*accent_light, 220),
+            width=2,
+        )
+        draw.text((left_x + 22, cur_y + 9), badge, font=font_badge, fill=accent_light)
+        cur_y += bh + 34
+
+        # Headline (wrap tối đa 2 dòng)
+        for line in textwrap.wrap(headline, width=32)[:2]:
+            draw.text((left_x, cur_y), line, font=font_h1, fill=(255, 255, 255))
+            cur_y += 62
+
+        cur_y += 10
+        # Subheadline (wrap tối đa 2 dòng)
+        for line in textwrap.wrap(subheadline, width=58)[:2]:
+            draw.text((left_x, cur_y), line, font=font_sub, fill=(203, 213, 225))
+            cur_y += 38
+
+        cur_y += 28
+        # Bullets
+        for b_text in bullets:
+            box_h = 68
+            draw.rounded_rectangle(
+                [(left_x, cur_y), (width - left_x, cur_y + box_h)],
+                radius=16,
+                fill=(255, 255, 255, 16),
+                outline=(255, 255, 255, 30),
+                width=1,
+            )
+            draw.rounded_rectangle(
+                [(left_x + 18, cur_y + 16), (left_x + 54, cur_y + 52)],
+                radius=10,
+                fill=accent,
+            )
+            draw.text((left_x + 28, cur_y + 19), "+", font=font_bullet, fill=(255, 255, 255))
+            draw.text((left_x + 74, cur_y + 19), b_text[:62], font=font_bullet, fill=(241, 245, 249))
+            cur_y += box_h + 18
+
+        # Footer CTA + Brand
+        footer_y = height - 178
+        cta_bbox = draw.textbbox((0, 0), cta, font=font_cta)
+        cw = (cta_bbox[2] - cta_bbox[0]) + 64
+        ch = 64
+        draw.rounded_rectangle(
+            [(left_x, footer_y), (left_x + cw, footer_y + ch)],
+            radius=16,
+            fill=accent,
+        )
+        draw.text((left_x + 32, footer_y + 16), cta, font=font_cta, fill=(255, 255, 255))
+
+        brand_text = "LeadHunter Studio"
+        br_bbox = draw.textbbox((0, 0), brand_text, font=font_brand)
+        br_w = br_bbox[2] - br_bbox[0]
+        draw.text((width - left_x - br_w, footer_y + 20), brand_text, font=font_brand, fill=(148, 163, 184))
+
+        img.save(out_path, format="PNG", optimize=True)
+
+    @staticmethod
+    def _render_banner_card_playwright(generated: GeneratedPost, out_path: Path) -> None:
+        """Fallback render ảnh banner bằng Playwright Chromium nếu chưa cài Pillow."""
         from playwright.sync_api import sync_playwright
 
         palettes = {
@@ -556,7 +821,10 @@ class GeminiLeadAgent:
 </html>"""
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
             try:
                 page = browser.new_page(viewport={"width": 1200, "height": 900})
                 page.set_content(card_html, wait_until="load")

@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from src.ai_agent import GeminiLeadAgent, LeadAnalysis
 from src.config import load_settings
-from src.db import LeadDatabase
+from src.db import LeadDatabase, get_database
 from src.fb_browser import FacebookBrowser, ScrapedPost, estimate_post_age_minutes, human_sleep
 from src.report import export_commented_posts_report
 
@@ -147,11 +147,13 @@ def process_publish_queue(
 def run_publish_once() -> None:
     """Chạy 1 lượt đăng các bài đang chờ trong hàng đợi rồi thoát."""
     settings = load_settings()
-    db = LeadDatabase(settings.database_url)
+    db = get_database(settings.database_url)
     with FacebookBrowser(
         profile_dir=settings.browser_profile_dir,
         headless=settings.headless,
         proxy_server=settings.proxy_server,
+        enable_screenshot=settings.enable_screenshot,
+        screenshot_min_interval_sec=settings.screenshot_min_interval_sec,
     ) as fb:
         if not fb.ensure_logged_in():
             logger.error("Chưa đăng nhập Facebook! Hãy chạy `python -m src.main --login` trước.")
@@ -201,7 +203,7 @@ def score_lead_candidate(
     return total_score, simplicity_points, recency_points, effective_age_minutes
 
 
-def run_single_cycle() -> bool:
+def run_single_cycle(agent: GeminiLeadAgent | None = None) -> bool:
     """Chạy đúng 1 chu kỳ: mở trình duyệt -> quét group -> chấm điểm -> comment 1 bài -> đóng trình duyệt."""
     settings = load_settings()
     if not settings.gemini_api_keys:
@@ -209,17 +211,20 @@ def run_single_cycle() -> bool:
     if not settings.group_urls and not settings.group_search_keywords:
         raise RuntimeError("Thiếu cả GROUP_URLS lẫn GROUP_SEARCH_KEYWORDS trong file .env")
 
-    db = LeadDatabase(settings.database_url)
-    agent = GeminiLeadAgent(
-        api_keys=settings.gemini_api_keys,
-        models=settings.gemini_models,
-        pricing_rules_path=settings.pricing_rules_path,
-    )
+    db = get_database(settings.database_url)
+    if agent is None:
+        agent = GeminiLeadAgent(
+            api_keys=settings.gemini_api_keys,
+            models=settings.gemini_models,
+            pricing_rules_path=settings.pricing_rules_path,
+        )
 
     with FacebookBrowser(
         profile_dir=settings.browser_profile_dir,
         headless=settings.headless,
         proxy_server=settings.proxy_server,
+        enable_screenshot=settings.enable_screenshot,
+        screenshot_min_interval_sec=settings.screenshot_min_interval_sec,
     ) as fb:
         if not fb.ensure_logged_in():
             logger.error("Chưa đăng nhập Facebook! Hãy chạy `python -m src.main --login` trước.")
@@ -234,20 +239,33 @@ def run_single_cycle() -> bool:
         # 0a. Xử lý hàng đợi tự động đăng bài (nếu có)
         process_publish_queue(fb, db)
 
-        # 0b. Tổng hợp danh sách group: cố định + tự tìm theo từ khóa
+        # 0b. Tổng hợp danh sách group: cố định (GROUP_URLS + link_group.txt) + tìm theo từ khóa (nếu không tắt)
         target_groups: list[str] = list(settings.group_urls)
-        for kw in settings.group_search_keywords:
-            logger.info("Đang tìm group theo từ khóa: '%s'", kw)
-            found = fb.search_groups_by_keyword(kw, max_groups=settings.max_groups_per_keyword)
-            logger.info("Tìm thấy %d group cho từ khóa '%s'", len(found), kw)
-            for g in found:
-                if g not in target_groups:
-                    target_groups.append(g)
-            human_sleep(3.0, 6.0)
+        if settings.skip_group_search:
+            logger.info(
+                "Bỏ qua bước tìm kiếm group theo từ khóa (dùng trực tiếp %d group cố định).",
+                len(target_groups),
+            )
+        else:
+            for kw in settings.group_search_keywords:
+                cached_groups = db.get_cached_keyword_groups(kw, max_age_hours=settings.group_cache_hours)
+                if cached_groups is not None:
+                    found = cached_groups[: settings.max_groups_per_keyword]
+                    logger.info("Dùng cache %d group cho từ khóa '%s' (tối đa %.0fh).", len(found), kw, settings.group_cache_hours)
+                else:
+                    logger.info("Đang tìm group theo từ khóa: '%s'", kw)
+                    found = fb.search_groups_by_keyword(kw, max_groups=settings.max_groups_per_keyword)
+                    logger.info("Tìm thấy %d group cho từ khóa '%s'", len(found), kw)
+                    if found:
+                        db.set_cached_keyword_groups(kw, found)
+                    human_sleep(3.0, 6.0)
+                for g in found:
+                    if g not in target_groups:
+                        target_groups.append(g)
 
         # 1. Quét hết các group trong vòng này:
-        #    - Bài đã quét trước đó (kể cả không phải Lead) -> bỏ qua luôn, không quét lại.
-        #    - Bài Lead mới -> lưu DB kèm độ phức tạp & nội dung comment nháp để so sánh cùng pool.
+        #    - Kiểm tra hàng loạt bài đã quét bằng 1 query DB -> bỏ qua luôn, không quét lại.
+        #    - Phân tích batch các bài mới để giảm số lần gọi Gemini API.
         new_leads_count = 0
         for group_url in target_groups:
             logger.info("Đang quét group: %s", group_url)
@@ -262,11 +280,17 @@ def run_single_cycle() -> bool:
                 settings.max_post_age_days,
             )
 
-            for post in posts:
-                if db.is_post_seen(post.post_url):
-                    continue
+            seen_urls = db.get_seen_post_urls([p.post_url for p in posts])
+            unseen_posts = [p for p in posts if p.post_url not in seen_urls]
+            if not unseen_posts:
+                continue
 
-                analysis = agent.analyze_post(post.author_name, post.content)
+            analyses = agent.analyze_posts_batch(
+                [(p.author_name, p.content) for p in unseen_posts],
+                batch_size=6,
+            )
+
+            for post, analysis in zip(unseen_posts, analyses):
                 db.save_post(
                     post_url=post.post_url,
                     group_url=group_url,
@@ -411,12 +435,24 @@ def run_single_cycle() -> bool:
 
 
 def run_bot_loop() -> None:
-    """Tự động chạy 1 chu kỳ mỗi 30 phút; sau khi comment xong sẽ đóng trình duyệt và chờ chu kỳ tiếp theo."""
+    """Tự động chạy 1 chu kỳ mỗi 30 phút; giữ nguyên agent để bảo toàn cooldown API key/model."""
+    cached_agent: GeminiLeadAgent | None = None
+    cached_signature: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+
     while True:
         settings = load_settings()
+        sig = (tuple(settings.gemini_api_keys), tuple(settings.gemini_models))
+        if settings.gemini_api_keys and (cached_agent is None or cached_signature != sig):
+            cached_agent = GeminiLeadAgent(
+                api_keys=settings.gemini_api_keys,
+                models=settings.gemini_models,
+                pricing_rules_path=settings.pricing_rules_path,
+            )
+            cached_signature = sig
+
         cycle_start = time.monotonic()
         try:
-            ok = run_single_cycle()
+            ok = run_single_cycle(agent=cached_agent)
             if not ok:
                 return
         except Exception as exc:

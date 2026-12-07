@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 from dotenv import dotenv_values
 from src.ai_agent import GeminiLeadAgent
 from src.config import load_settings
-from src.db import LeadDatabase
+from src.db import LeadDatabase, get_database
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
@@ -50,8 +50,24 @@ EDITABLE_ENV_KEYS = [
     "SCAN_INTERVAL_MIN_SEC",
     "SCAN_INTERVAL_MAX_SEC",
     "HEADLESS",
+    "ENABLE_SCREENSHOT",
     "PROXY_SERVER",
 ]
+
+_SESSION_CACHE_TTL = 60.0
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE: dict[str, tuple[float, dict | None]] = {}
+
+
+def _get_db() -> LeadDatabase:
+    return get_database(_get_database_url())
+
+
+def _invalidate_session_cache(token: str) -> None:
+    if not token:
+        return
+    with _SESSION_CACHE_LOCK:
+        _SESSION_CACHE.pop(token, None)
 
 
 class BotProcessManager:
@@ -347,7 +363,7 @@ def _read_leads_summary() -> dict:
     max_dms = int((env_vals.get("MAX_DMS_PER_DAY") or "8").strip() or 8)
 
     try:
-        db = LeadDatabase(_get_database_url())
+        db = _get_db()
         return db.get_leads_summary(max_comments=max_comments, max_dms=max_dms)
     except Exception:
         return {
@@ -426,11 +442,23 @@ class BotRequestHandler(BaseHTTPRequestHandler):
         token = self._get_cookie(SESSION_COOKIE_NAME)
         if not token:
             return None
+        now = time.monotonic()
+        with _SESSION_CACHE_LOCK:
+            cached = _SESSION_CACHE.get(token)
+            if cached is not None and cached[0] > now:
+                user = cached[1]
+                if not user or not _is_email_allowed(user.get("email", "")):
+                    return None
+                return user
         try:
-            db = LeadDatabase(_get_database_url())
+            db = _get_db()
             user = db.get_session_user(token)
         except Exception:
             return None
+        with _SESSION_CACHE_LOCK:
+            if len(_SESSION_CACHE) > 256:
+                _SESSION_CACHE.clear()
+            _SESSION_CACHE[token] = (now + _SESSION_CACHE_TTL, user)
         if not user:
             return None
         if not _is_email_allowed(user.get("email", "")):
@@ -548,7 +576,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                 self._send_redirect(f"/login?error={msg}", cookies=[clear_state])
                 return
 
-            db = LeadDatabase(_get_database_url())
+            db = _get_db()
             user = db.upsert_google_user(
                 email=email,
                 name=str(userinfo.get("name") or ""),
@@ -604,7 +632,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/publish":
-            db = LeadDatabase(_get_database_url())
+            db = _get_db()
             env_vals = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
             configured_groups = [
                 g.strip() for g in str(env_vals.get("GROUP_URLS") or "").split(",") if g.strip()
@@ -619,7 +647,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/publish/campaigns":
-            db = LeadDatabase(_get_database_url())
+            db = _get_db()
             self._send_json({"ok": True, "campaigns": db.get_publish_campaigns(limit=50)})
             return
 
@@ -688,7 +716,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                         status=HTTPStatus.FORBIDDEN,
                     )
                     return
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 if db.get_user_by_email(email) is not None:
                     self._send_json({"ok": False, "message": "Email này đã được đăng ký. Hãy chuyển sang đăng nhập."}, status=HTTPStatus.CONFLICT)
                     return
@@ -712,7 +740,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                         status=HTTPStatus.FORBIDDEN,
                     )
                     return
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 user = db.get_user_by_email(email)
                 if not user or not user.get("password_hash") or not _verify_password(password, user["password_hash"]):
                     self._send_json({"ok": False, "message": "Email hoặc mật khẩu không đúng (hoặc tài khoản này chỉ đăng nhập bằng Google)."}, status=HTTPStatus.UNAUTHORIZED)
@@ -727,8 +755,9 @@ class BotRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/auth/logout":
                 token = self._get_cookie(SESSION_COOKIE_NAME)
                 if token:
+                    _invalidate_session_cache(token)
                     try:
-                        LeadDatabase(_get_database_url()).delete_session(token)
+                        _get_db().delete_session(token)
                     except Exception:
                         pass
                 clear_cookie = self._make_cookie(SESSION_COOKIE_NAME, "", max_age=0)
@@ -879,7 +908,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                         image_paths = [str(img_path)]
                         generated_img_url = f"/api/generated-image?name={img_path.name}"
 
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 created_ids: list[int] = []
                 if post_to_profile:
                     created_ids.append(
@@ -965,7 +994,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
 
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 if campaign_id > 0:
                     db.update_publish_campaign(
                         campaign_id=campaign_id,
@@ -1001,7 +1030,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                 data = self._read_json_body()
                 campaign_id = int(data.get("id") or 0)
                 run_now = bool(data.get("run_now", False))
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 camp = db.get_publish_campaign(campaign_id)
                 if not camp:
                     self._send_json({"ok": False, "message": "Không tìm thấy chiến dịch."}, status=HTTPStatus.NOT_FOUND)
@@ -1086,7 +1115,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                 if campaign_id <= 0:
                     self._send_json({"ok": False, "message": "ID chiến dịch không hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
                     return
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 db.delete_publish_campaign(campaign_id)
                 self._send_json({"ok": True, "message": "Đã xóa chiến dịch."})
                 return
@@ -1097,7 +1126,7 @@ class BotRequestHandler(BaseHTTPRequestHandler):
                 if task_id <= 0:
                     self._send_json({"ok": False, "message": "ID tác vụ không hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
                     return
-                db = LeadDatabase(_get_database_url())
+                db = _get_db()
                 db.delete_publish_task(task_id)
                 self._send_json({"ok": True, "message": "Đã xóa tác vụ đăng bài."})
                 return

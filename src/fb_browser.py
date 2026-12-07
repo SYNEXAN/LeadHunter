@@ -247,12 +247,27 @@ def human_sleep(min_sec: float = 1.5, max_sec: float = 4.0) -> None:
 
 
 def human_type(page: Page, text: str) -> None:
-    """Gõ văn bản từng ký tự với độ trễ ngẫu nhiên."""
-    for ch in text:
-        if ch == "\n":
+    """Nhập văn bản nhanh nhưng tự nhiên (gõ nhanh với câu ngắn, chèn theo đoạn với bài dài)."""
+    if not text:
+        return
+    if len(text) <= 120:
+        for ch in text:
+            if ch == "\n":
+                page.keyboard.press("Shift+Enter")
+            else:
+                page.keyboard.type(ch, delay=random.randint(15, 40))
+        return
+
+    lines = text.split("\n")
+    for idx, line in enumerate(lines):
+        if line:
+            chunk_size = 40
+            for start in range(0, len(line), chunk_size):
+                page.keyboard.insert_text(line[start : start + chunk_size])
+                time.sleep(random.uniform(0.06, 0.16))
+        if idx < len(lines) - 1:
             page.keyboard.press("Shift+Enter")
-        else:
-            page.keyboard.type(ch, delay=random.randint(35, 95))
+            time.sleep(random.uniform(0.05, 0.12))
 
 
 class FacebookBrowser:
@@ -264,25 +279,37 @@ class FacebookBrowser:
         headless: bool = True,
         proxy_server: str | None = None,
         screenshot_path: Path | None = Path("./data/playwright_screen.jpg"),
+        enable_screenshot: bool | None = None,
+        screenshot_min_interval_sec: float = 8.0,
     ) -> None:
         self.profile_dir = profile_dir
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.headless = headless
         self.proxy_server = proxy_server
         self.screenshot_path = screenshot_path
+        if enable_screenshot is None:
+            default_val = "false" if os.getenv("RENDER") else "true"
+            enable_screenshot = os.getenv("ENABLE_SCREENSHOT", default_val).lower() in ("1", "true", "yes")
+        self.enable_screenshot = enable_screenshot
+        self.screenshot_min_interval_sec = max(0.0, float(screenshot_min_interval_sec))
+        self._last_snap_at: float = 0.0
         self._pw = None
         self.context: BrowserContext | None = None
         self.page: Page | None = None
 
-    def _snap(self) -> None:
-        """Chụp khung hình hiện tại của Playwright (ghi atomic để Web UI đọc an toàn)."""
-        if not self.screenshot_path or self.page is None:
+    def _snap(self, force: bool = False) -> None:
+        """Chụp khung hình hiện tại của Playwright (có giới hạn tần suất để giảm tải CPU trên Render)."""
+        if not self.enable_screenshot or not self.screenshot_path or self.page is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_snap_at) < self.screenshot_min_interval_sec:
             return
         try:
             self.screenshot_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.screenshot_path.with_suffix(".tmp.jpg")
-            self.page.screenshot(path=str(tmp_path), type="jpeg", quality=68)
+            self.page.screenshot(path=str(tmp_path), type="jpeg", quality=55)
             os.replace(tmp_path, self.screenshot_path)
+            self._last_snap_at = now
         except Exception:
             pass
 
@@ -480,7 +507,6 @@ class FacebookBrowser:
 
             self.page.mouse.wheel(0, random.randint(650, 1050))
             human_sleep(1.5, 2.8)
-            self._snap()
 
         return found
 
@@ -500,7 +526,6 @@ class FacebookBrowser:
         for _ in range(3):
             self.page.mouse.wheel(0, random.randint(600, 1000))
             human_sleep(1.5, 3.0)
-            self._snap()
 
         # Trích xuất thông tin bài viết chính từ các item trực tiếp của div[role="feed"]
         raw_posts = self.page.evaluate(

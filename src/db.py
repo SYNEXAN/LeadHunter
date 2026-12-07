@@ -1,10 +1,32 @@
 """Quản lý cơ sở dữ liệu PostgreSQL để chống trùng lặp và lưu lịch sử tư vấn."""
 
 import json
+import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 
 import psycopg
 from psycopg.rows import dict_row
+
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover
+    ConnectionPool = None  # type: ignore[assignment,misc]
+
+_DB_LOCK = threading.Lock()
+_DB_INSTANCES: dict[str, "LeadDatabase"] = {}
+_INITIALIZED_URLS: set[str] = set()
+
+
+def get_database(database_url: str) -> "LeadDatabase":
+    """Trả về instance LeadDatabase dùng chung (singleton theo database_url)."""
+    url = (database_url or "").strip()
+    with _DB_LOCK:
+        inst = _DB_INSTANCES.get(url)
+        if inst is None:
+            inst = LeadDatabase(url)
+            _DB_INSTANCES[url] = inst
+        return inst
 
 
 class LeadDatabase:
@@ -12,10 +34,36 @@ class LeadDatabase:
 
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
-        self._init_schema()
+        self._pool = (
+            ConnectionPool(
+                conninfo=database_url,
+                min_size=1,
+                max_size=5,
+                timeout=30,
+                kwargs={"row_factory": dict_row},
+            )
+            if ConnectionPool is not None
+            else None
+        )
+        with _DB_LOCK:
+            if database_url not in _INITIALIZED_URLS:
+                self._init_schema()
+                _INITIALIZED_URLS.add(database_url)
 
-    def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self.database_url, row_factory=dict_row)
+    @contextmanager
+    def _connect(self):
+        if self._pool is not None:
+            with self._pool.connection() as conn:
+                with conn.transaction():
+                    yield conn
+        else:
+            with psycopg.connect(self.database_url, row_factory=dict_row) as conn:
+                yield conn
+
+    def close(self) -> None:
+        """Đóng connection pool khi tắt ứng dụng."""
+        if self._pool is not None:
+            self._pool.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -141,6 +189,15 @@ class LeadDatabase:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS keyword_groups_cache (
+                    keyword TEXT PRIMARY KEY,
+                    group_urls TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
             conn.execute(
                 "ALTER TABLE posts ADD COLUMN IF NOT EXISTS complexity_score INTEGER NOT NULL DEFAULT 3"
@@ -175,6 +232,60 @@ class LeadDatabase:
                 "SELECT 1 FROM posts WHERE post_url = %s", (post_url,)
             ).fetchone()
             return row is not None
+
+    def get_seen_post_urls(self, post_urls: list[str]) -> set[str]:
+        """Kiểm tra hàng loạt nhiều URL bài viết trong 1 query duy nhất."""
+        unique_urls = list(dict.fromkeys(u for u in post_urls if u))
+        if not unique_urls:
+            return set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT post_url FROM posts WHERE post_url = ANY(%s)",
+                (unique_urls,),
+            ).fetchall()
+        return {str(r["post_url"]) for r in rows}
+
+    def get_cached_keyword_groups(self, keyword: str, max_age_hours: float = 24.0) -> list[str] | None:
+        """Lấy danh sách URL group đã cache theo từ khóa nếu chưa quá `max_age_hours` giờ."""
+        norm_kw = (keyword or "").strip().lower()
+        if not norm_kw:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT group_urls, updated_at FROM keyword_groups_cache WHERE keyword = %s",
+                (norm_kw,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            updated_dt = datetime.fromisoformat(str(row["updated_at"]))
+            if (datetime.utcnow() - updated_dt) > timedelta(hours=max_age_hours):
+                return None
+            urls = json.loads(row["group_urls"] or "[]")
+            if isinstance(urls, list):
+                return [str(u) for u in urls if u]
+        except Exception:
+            return None
+        return None
+
+    def set_cached_keyword_groups(self, keyword: str, group_urls: list[str]) -> None:
+        """Lưu danh sách URL group tìm được theo từ khóa để tái sử dụng trong ngày."""
+        norm_kw = (keyword or "").strip().lower()
+        if not norm_kw:
+            return
+        now_iso = datetime.utcnow().isoformat()
+        payload = json.dumps(list(dict.fromkeys(group_urls)), ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO keyword_groups_cache (keyword, group_urls, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (keyword) DO UPDATE SET
+                    group_urls = EXCLUDED.group_urls,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (norm_kw, payload, now_iso),
+            )
 
     def is_author_messaged(self, author_profile_url: str) -> bool:
         """Kiểm tra đã từng nhắn tin cho người này chưa để tránh spam."""
