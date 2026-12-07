@@ -75,14 +75,16 @@ def load_settings() -> Settings:
     if single_key and single_key not in gemini_api_keys:
         gemini_api_keys.insert(0, single_key)
 
-    single_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    single_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     raw_models = os.getenv("GEMINI_MODELS", "")
     gemini_models = [m.strip() for m in raw_models.replace("\n", ",").split(",") if m.strip()]
     if not gemini_models:
         gemini_models = [
-            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.6-flash",
+            "gemini-flash-lite-latest",
             single_model,
-            "gemini-2.5-flash",
         ]
         # Loại bỏ trùng lặp nhưng giữ nguyên thứ tự
         gemini_models = list(dict.fromkeys(m for m in gemini_models if m))

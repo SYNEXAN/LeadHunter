@@ -152,8 +152,29 @@ class GeminiLeadAgent:
         # Lưu thời điểm hết cooldown cho từng cặp (key_idx, model_name)
         self._cooldown_lock = threading.Lock()
         self._cooldown_until: dict[tuple[int, str], float] = {}
+        self._last_working: tuple[int, str] | None = None
+        self._filter_available_models()
         self.pricing_rules_path = pricing_rules_path
         self.pricing_rules = self._load_pricing_rules(pricing_rules_path)
+
+    def _filter_available_models(self) -> None:
+        """Kiểm tra danh sách model khả dụng từ API key để loại bỏ các model đã ngừng hỗ trợ (404)."""
+        try:
+            supported: set[str] = set()
+            for m in self.clients[0].models.list():
+                name = (getattr(m, "name", "") or "").replace("models/", "").strip()
+                actions = getattr(m, "supported_actions", None) or []
+                if name and "generateContent" in actions:
+                    supported.add(name)
+            if supported:
+                filtered = [m for m in self.models if m in supported]
+                if filtered:
+                    removed = [m for m in self.models if m not in supported]
+                    if removed:
+                        logger.info("Đã loại các model không còn khả dụng trên API key: %s", ", ".join(removed))
+                    self.models = filtered
+        except Exception as exc:
+            logger.debug("Không thể tự lọc danh sách model từ API (%s), giữ nguyên cấu hình.", exc)
 
     def _get_pricing_rules(self) -> str:
         """Đọc lại file rule mỗi lần gọi để áp dụng thay đổi ngay lập tức."""
@@ -182,14 +203,26 @@ class GeminiLeadAgent:
                     for m_name in self.models
                 ]
 
+            # Ưu tiên gọi lại cặp (key_idx, model) vừa chạy thành công gần nhất
+            if (
+                self._last_working is not None
+                and self._last_working in candidates
+                and candidates[0] != self._last_working
+            ):
+                candidates.remove(self._last_working)
+                candidates.insert(0, self._last_working)
+
         for k_idx, m_name in candidates:
             client = self.clients[k_idx]
             try:
-                return client.models.generate_content(
+                resp = client.models.generate_content(
                     model=m_name,
                     contents=contents,
                     config=config,
                 )
+                with self._cooldown_lock:
+                    self._last_working = (k_idx, m_name)
+                return resp
             except genai_errors.APIError as exc:
                 last_exc = exc
                 msg = str(exc).lower()
@@ -437,7 +470,7 @@ class GeminiLeadAgent:
         output_dir.mkdir(parents=True, exist_ok=True)
         out_path = output_dir / f"post_{int(time.time() * 1000)}.png"
 
-        image_models = ["gemini-2.5-flash-image"]
+        image_models = ["gemini-3.1-flash-lite-image", "gemini-3.1-flash-image"]
         now = time.time()
         for k_idx, client in enumerate(self.clients):
             for img_model in image_models:
