@@ -33,6 +33,7 @@ class Settings:
     cycle_interval_sec: int
     lead_pool_max_hours: float
     headless: bool
+    use_http_scraper: bool
     enable_screenshot: bool
     screenshot_min_interval_sec: float
     group_cache_hours: float
@@ -111,6 +112,7 @@ def load_settings() -> Settings:
         cycle_interval_sec=int(os.getenv("CYCLE_INTERVAL_SEC", "1800")),
         lead_pool_max_hours=float(os.getenv("LEAD_POOL_MAX_HOURS", "2")),
         headless=os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes"),
+        use_http_scraper=os.getenv("USE_HTTP_SCRAPER", "true").lower() in ("1", "true", "yes"),
         enable_screenshot=enable_screenshot,
         screenshot_min_interval_sec=float(os.getenv("SCREENSHOT_MIN_INTERVAL_SEC", "8")),
         group_cache_hours=float(os.getenv("GROUP_CACHE_HOURS", "24")),
