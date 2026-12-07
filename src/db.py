@@ -13,7 +13,7 @@ try:
 except ImportError:  # pragma: no cover
     ConnectionPool = None  # type: ignore[assignment,misc]
 
-_DB_LOCK = threading.Lock()
+_DB_LOCK = threading.RLock()
 _DB_INSTANCES: dict[str, "LeadDatabase"] = {}
 _INITIALIZED_URLS: set[str] = set()
 
