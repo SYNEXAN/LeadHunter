@@ -54,6 +54,10 @@ def find_chromium_binary() -> str | None:
             for m in reversed(matches):
                 if os.path.isfile(m) and os.access(m, os.X_OK):
                     return m
+
+    for sys_bin in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if os.path.isfile(sys_bin) and os.access(sys_bin, os.X_OK):
+            return sys_bin
     return None
 
 
@@ -301,8 +305,10 @@ class FacebookCdpBrowser:
             raise RuntimeError("Không tìm thấy binary chrome-headless-shell/chromium.")
 
         port = _pick_free_port()
-        args = [
-            binary,
+        args = [binary]
+        if "headless" not in os.path.basename(binary).lower():
+            args.append("--headless=new")
+        args.extend([
             "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
@@ -325,7 +331,7 @@ class FacebookCdpBrowser:
             "--lang=vi-VN",
             f"--remote-debugging-port={port}",
             "about:blank",
-        ]
+        ])
         if self.proxy_server:
             args.insert(-1, f"--proxy-server={self.proxy_server}")
 

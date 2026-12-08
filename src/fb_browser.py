@@ -339,9 +339,19 @@ class FacebookBrowser:
         viewport = {"width": 960, "height": 640} if self.headless else {"width": 1366, "height": 860}
         has_env_cookies = bool(os.getenv("FB_COOKIES_B64", "").strip() or os.getenv("FB_COOKIES_JSON", "").strip())
 
-        # Khi chạy headless kèm FB_COOKIES env (Render/Docker), dùng ephemeral context nhẹ RAM hơn nhiều so với persistent profile
+        # Nếu môi trường (như Hugging Face Gradio Space) cài sẵn system chromium thay vì playwright install
+        sys_chromium: str | None = None
+        if not os.path.isdir("/ms-playwright") and not os.path.isdir(os.path.expanduser("~/.cache/ms-playwright")):
+            for cand in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    sys_chromium = cand
+                    break
+
+        # Khi chạy headless kèm FB_COOKIES env (Render/Docker/HF), dùng ephemeral context nhẹ RAM hơn nhiều so với persistent profile
         if self.headless and has_env_cookies:
             launch_opts: dict = {"headless": True, "args": chromium_args}
+            if sys_chromium:
+                launch_opts["executable_path"] = sys_chromium
             if self.proxy_server:
                 launch_opts["proxy"] = {"server": self.proxy_server}
             self._browser = self._pw.chromium.launch(**launch_opts)
@@ -354,6 +364,8 @@ class FacebookBrowser:
                 "locale": "vi-VN",
                 "args": chromium_args,
             }
+            if sys_chromium:
+                launch_kwargs["executable_path"] = sys_chromium
             if self.proxy_server:
                 launch_kwargs["proxy"] = {"server": self.proxy_server}
             self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
