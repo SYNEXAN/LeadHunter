@@ -6,7 +6,7 @@ import json
 import logging
 import random
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from src.ai_agent import GeminiLeadAgent, LeadAnalysis
 from src.config import Settings, load_settings
 from src.db import LeadDatabase, get_database
@@ -298,7 +298,7 @@ def _comment_top_pending_lead(
         )
         return
 
-    now_utc = datetime.utcnow()
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     now_local = datetime.now()
     scored_leads: list[tuple[float, float, float, float, dict]] = []
     for lead in pending_leads:

@@ -109,6 +109,8 @@ def _load_cookies_for_cdp() -> list[dict[str, Any]]:
             ss = str(c.get("sameSite") or "").strip().lower()
             if ss in same_site_map:
                 item["sameSite"] = same_site_map[ss]
+                if item["sameSite"] == "None":
+                    item["secure"] = True
             result.append(item)
         return result
     except Exception as exc:
@@ -213,6 +215,9 @@ class _SimpleWS:
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         self._sock.sendall(bytes(header) + masked)
 
+    def set_timeout(self, timeout: float) -> None:
+        self._sock.settimeout(max(1.0, float(timeout)))
+
     def close(self) -> None:
         try:
             self._sock.close()
@@ -240,22 +245,29 @@ class FacebookCdpBrowser:
     def is_available(cls) -> bool:
         return find_chromium_binary() is not None and bool(_load_cookies_for_cdp())
 
-    def _cdp(self, method: str, params: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    def _cdp(self, method: str, params: dict[str, Any] | None = None, timeout: float = 45.0) -> dict[str, Any]:
         assert self._ws is not None
         self._cmd_id += 1
         req_id = self._cmd_id
+        self._ws.set_timeout(timeout)
         self._ws.send_text(json.dumps({"id": req_id, "method": method, "params": params or {}}))
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            raw = self._ws.recv_text()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"CDP {method} quá thời gian ({timeout:.0f}s).")
+            self._ws.set_timeout(remaining)
+            try:
+                raw = self._ws.recv_text()
+            except socket.timeout as exc:
+                raise TimeoutError(f"CDP {method} quá thời gian ({timeout:.0f}s).") from exc
             msg = json.loads(raw)
             if msg.get("id") == req_id:
                 if "error" in msg:
                     raise RuntimeError(f"CDP {method} lỗi: {msg['error']}")
                 return msg.get("result") or {}
-        raise TimeoutError(f"CDP {method} quá thời gian ({timeout}s).")
 
-    def _eval(self, expression: str, await_promise: bool = False) -> Any:
+    def _eval(self, expression: str, await_promise: bool = False, timeout: float = 45.0) -> Any:
         res = self._cdp(
             "Runtime.evaluate",
             {
@@ -263,6 +275,7 @@ class FacebookCdpBrowser:
                 "returnByValue": True,
                 "awaitPromise": await_promise,
             },
+            timeout=timeout,
         )
         if "exceptionDetails" in res:
             return None
@@ -305,8 +318,10 @@ class FacebookCdpBrowser:
             "--no-zygote",
             "--single-process",
             "--disable-blink-features=AutomationControlled",
-            "--js-flags=--max-old-space-size=96",
-            "--window-size=960,640",
+            "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+            "--blink-settings=imagesEnabled=false",
+            "--js-flags=--max-old-space-size=160",
+            "--window-size=1280,900",
             "--lang=vi-VN",
             f"--remote-debugging-port={port}",
             "about:blank",
@@ -342,8 +357,7 @@ class FacebookCdpBrowser:
             self.__exit__(None, None, None)
             raise RuntimeError("Không kết nối được tới CDP của chrome-headless-shell.")
 
-        self._ws = _SimpleWS(ws_url, timeout=30.0)
-        self._cdp("Page.enable")
+        self._ws = _SimpleWS(ws_url, timeout=45.0)
         self._cdp("Network.enable")
         self._cdp(
             "Network.setBlockedURLs",
@@ -354,12 +368,22 @@ class FacebookCdpBrowser:
                     "*.png*",
                     "*.gif*",
                     "*.webp*",
+                    "*.avif*",
+                    "*.svg*",
+                    "*.ico*",
                     "*.mp4*",
                     "*.webm*",
+                    "*.m4s*",
+                    "*.mp3*",
+                    "*.m4a*",
                     "*.woff*",
                     "*.woff2*",
+                    "*.ttf*",
+                    "*.otf*",
                     "*/ajax/bz*",
                     "*logging_client_events*",
+                    "*graph.facebook.com/logging*",
+                    "*/tr?*",
                 ]
             },
         )
@@ -462,7 +486,116 @@ class FacebookCdpBrowser:
                 )
                 time.sleep(0.08)
 
-    def _find_and_focus_comment_box(self, timeout_sec: float = 18.0) -> dict[str, Any] | None:
+    def _wait_page_ready(self, timeout_sec: float = 45.0) -> None:
+        """Chờ DOM sẵn sàng (tránh gọi Runtime.evaluate dồn dập khi CPU Render đang parse JS Facebook)."""
+        time.sleep(random.uniform(3.5, 5.0))
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                state = self._eval("document.readyState", timeout=60.0)
+                if state in ("interactive", "complete"):
+                    # Cho React thêm chút thời gian hydrate khung bình luận
+                    time.sleep(random.uniform(2.0, 3.0))
+                    return
+            except TimeoutError:
+                # Renderer đang bận parse JS nặng trên CPU thấp -> chờ tiếp nếu còn deadline
+                pass
+            time.sleep(1.5)
+
+    def _is_logged_out_dom(self) -> bool:
+        """Kiểm tra xem trang bài viết công khai có đang hiện form Đăng nhập (cookie hết hạn) không."""
+        js = """(() => {
+            const hasPass = !!document.querySelector('input[name="pass"]');
+            const hasLoginForm = !!document.querySelector('form[action*="/login"]');
+            return !!(hasPass || hasLoginForm);
+        })()"""
+        return bool(self._eval(js, timeout=30.0))
+
+    def _try_join_group(self) -> bool:
+        """Thử bấm nút 'Tham gia nhóm' / 'Join group' nếu tài khoản chưa tham gia group."""
+        join_js = """(() => {
+            const btns = Array.from(document.querySelectorAll('div[role="button"], a[role="button"]'));
+            const exactTargets = ['tham gia nhóm', 'join group', 'tham gia', 'join'];
+            const skipWords = ['đã tham gia', 'joined', 'hủy', 'cancel', 'ẩn danh', 'anonymous', 'đăng nhập', 'log in'];
+            for (const b of btns) {
+                const txt = ((b.innerText || b.getAttribute('aria-label') || '').trim()).toLowerCase();
+                if (!txt || txt.length > 25) continue;
+                if (skipWords.some(w => txt.includes(w))) continue;
+                if (exactTargets.includes(txt)) {
+                    const r = b.getBoundingClientRect();
+                    if (r.width > 20 && r.height > 12) {
+                        b.scrollIntoView({block: 'center'});
+                        b.click();
+                        return txt;
+                    }
+                }
+            }
+            return null;
+        })()"""
+        clicked_label = self._eval(join_js, timeout=30.0)
+        if not clicked_label:
+            return False
+
+        logger.info("[CDP] Đã bấm nút '%s' để tham gia group.", clicked_label)
+        time.sleep(random.uniform(2.5, 4.0))
+
+        # Đóng popup câu hỏi duyệt thành viên nếu có
+        has_q = self._eval(
+            """(() => {
+                const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]'));
+                return dialogs.some(d => {
+                    const t = (d.innerText || '').toLowerCase();
+                    return t.includes('trả lời câu hỏi') || t.includes('answer questions');
+                });
+            })()""",
+            timeout=20.0,
+        )
+        if has_q:
+            logger.info("[CDP] Group yêu cầu trả lời câu hỏi duyệt thành viên -> đóng popup.")
+            self._cdp(
+                "Input.dispatchKeyEvent",
+                {"type": "rawKeyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+            )
+            self._cdp(
+                "Input.dispatchKeyEvent",
+                {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+            )
+            time.sleep(1.0)
+            return False
+
+        self._cdp("Page.reload", {"ignoreCache": False}, timeout=45.0)
+        self._wait_page_ready(timeout_sec=40.0)
+        return True
+
+    def _diagnose_comment_page(self) -> str:
+        """Thu thập thông tin chẩn đoán ngắn gọn khi không tìm thấy ô bình luận."""
+        js = """(() => {
+            const textboxes = Array.from(document.querySelectorAll('div[role="textbox"], [contenteditable="true"]'))
+                .map(el => (el.getAttribute('aria-label') || el.tagName || '').slice(0, 40))
+                .slice(0, 5);
+            const hasJoin = Array.from(document.querySelectorAll('div[role="button"]')).some(b => {
+                const t = (b.innerText || '').trim().toLowerCase();
+                return t === 'tham gia nhóm' || t === 'join group';
+            });
+            return {
+                ready: document.readyState,
+                textboxes: textboxes,
+                hasJoin: hasJoin,
+                bodyLen: (document.body && document.body.innerText || '').length,
+            };
+        })()"""
+        try:
+            info = self._eval(js, timeout=20.0)
+            if isinstance(info, dict):
+                return (
+                    f"ready={info.get('ready')} | bodyLen={info.get('bodyLen')} "
+                    f"| hasJoin={info.get('hasJoin')} | textboxes={info.get('textboxes')}"
+                )
+        except Exception:
+            pass
+        return "no-diag"
+
+    def _find_and_focus_comment_box(self, timeout_sec: float = 35.0, min_attempts: int = 4) -> dict[str, Any] | None:
         """Tìm ô nhập bình luận trên DOM, scroll vào tầm nhìn và trả về tọa độ tâm (x, y)."""
         find_js = """(() => {
             const selectors = [
@@ -472,7 +605,8 @@ class FacebookCdpBrowser:
                 'div[role="textbox"][aria-label*="Comment as" i]',
                 'div[role="textbox"][aria-label*="bình luận" i]',
                 'div[role="textbox"][aria-label*="comment" i]',
-                'div[role="textbox"][contenteditable="true"]'
+                'div[role="textbox"][contenteditable="true"]',
+                'form [contenteditable="true"]'
             ];
             for (const sel of selectors) {
                 const nodes = Array.from(document.querySelectorAll(sel));
@@ -480,7 +614,7 @@ class FacebookCdpBrowser:
                     const label = (el.getAttribute('aria-label') || '').toLowerCase();
                     if (label.includes('tìm kiếm') || label.includes('search')) continue;
                     const rect = el.getBoundingClientRect();
-                    if (rect.width > 40 && rect.height > 12) {
+                    if (rect.width > 40 && rect.height > 10) {
                         el.scrollIntoView({block: 'center'});
                         const r2 = el.getBoundingClientRect();
                         return { x: r2.left + r2.width / 2, y: r2.top + r2.height / 2, label };
@@ -491,44 +625,66 @@ class FacebookCdpBrowser:
         })()"""
 
         click_comment_btn_js = """(() => {
-            const btns = Array.from(document.querySelectorAll(
+            const byAria = Array.from(document.querySelectorAll(
                 'div[role="button"][aria-label*="Bình luận" i], ' +
+                'div[role="button"][aria-label*="Viết bình luận" i], ' +
                 'div[role="button"][aria-label*="Leave a comment" i], ' +
                 'div[role="button"][aria-label*="Comment" i]'
             ));
-            for (const b of btns) {
+            for (const b of byAria) {
                 const r = b.getBoundingClientRect();
                 if (r.width > 20 && r.height > 12) {
                     b.scrollIntoView({block: 'center'});
                     b.click();
-                    return true;
+                    return 'aria';
                 }
             }
-            window.scrollBy(0, 500);
-            return false;
+            const byText = Array.from(document.querySelectorAll('div[role="button"]'));
+            for (const b of byText) {
+                const t = (b.innerText || '').trim().toLowerCase();
+                if (t === 'bình luận' || t === 'comment' || t === 'viết bình luận') {
+                    const r = b.getBoundingClientRect();
+                    if (r.width > 20 && r.height > 12) {
+                        b.scrollIntoView({block: 'center'});
+                        b.click();
+                        return 'text';
+                    }
+                }
+            }
+            window.scrollBy(0, 650);
+            return 'scroll';
         })()"""
 
         deadline = time.monotonic() + timeout_sec
+        attempt = 0
         tried_btn = False
-        while time.monotonic() < deadline:
-            found = self._eval(find_js)
+        while attempt < min_attempts or time.monotonic() < deadline:
+            attempt += 1
+            found = self._eval(find_js, timeout=45.0)
             if isinstance(found, dict) and "x" in found:
                 return found
-            if not tried_btn and (deadline - time.monotonic()) < (timeout_sec - 5.0):
-                self._eval(click_comment_btn_js)
+
+            if not tried_btn:
+                self._eval(click_comment_btn_js, timeout=30.0)
                 tried_btn = True
-            time.sleep(1.0)
+                time.sleep(2.5)
+            else:
+                self._eval("window.scrollBy(0, 450)", timeout=20.0)
+                time.sleep(2.0)
+
+            if attempt >= 6:
+                break
         return None
 
     def comment_on_post(self, post_url: str, comment_text: str) -> bool:
         """Mở bài viết bằng CDP siêu nhẹ và gửi bình luận."""
         try:
             logger.info("[CDP] Đang mở bài viết để bình luận: %s", post_url)
-            self._cdp("Page.navigate", {"url": post_url})
-            time.sleep(random.uniform(4.0, 6.0))
+            self._cdp("Page.navigate", {"url": post_url}, timeout=60.0)
+            self._wait_page_ready(timeout_sec=45.0)
             self._snap()
 
-            current_url = str(self._eval("window.location.href") or "")
+            current_url = str(self._eval("window.location.href", timeout=45.0) or "")
             if "login" in current_url.lower() or "checkpoint" in current_url.lower():
                 logger.error(
                     "[CDP] Facebook chuyển hướng sang trang đăng nhập/checkpoint (%s) -> cần cập nhật FB_COOKIES_B64.",
@@ -536,14 +692,27 @@ class FacebookCdpBrowser:
                 )
                 return False
 
-            box = self._find_and_focus_comment_box(timeout_sec=18.0)
+            if self._is_logged_out_dom():
+                logger.error(
+                    "[CDP] Trang bài viết hiện form Đăng nhập (cookie Facebook hết hạn hoặc không hợp lệ tại %s) -> cần cập nhật FB_COOKIES_B64.",
+                    current_url,
+                )
+                return False
+
+            box = self._find_and_focus_comment_box(timeout_sec=35.0, min_attempts=4)
             if not box:
-                title = str(self._eval("document.title") or "")[:80]
+                if self._try_join_group():
+                    box = self._find_and_focus_comment_box(timeout_sec=25.0, min_attempts=3)
+
+            if not box:
+                title = str(self._eval("document.title", timeout=20.0) or "")[:80]
+                diag = self._diagnose_comment_page()
                 logger.warning(
-                    "[CDP] Không tìm thấy ô bình luận tại %s (URL: %s | title: %s).",
+                    "[CDP] Không tìm thấy ô bình luận tại %s (URL: %s | title: %s | %s).",
                     post_url,
                     current_url,
                     title,
+                    diag,
                 )
                 self._snap()
                 return False
@@ -554,7 +723,28 @@ class FacebookCdpBrowser:
             time.sleep(random.uniform(0.8, 1.5))
             self._snap()
             self._press_enter()
-            time.sleep(random.uniform(3.5, 5.0))
+            time.sleep(random.uniform(2.0, 3.0))
+
+            # Fallback: nếu Enter chưa gửi (nút submit vẫn bật), thử bấm nút Gửi/Bình luận
+            self._eval(
+                """(() => {
+                    const submitBtn = document.querySelector(
+                        '#focused-state-composer-submit div[role="button"]:not([aria-disabled="true"]), ' +
+                        'div[role="button"][aria-label="Bình luận"]:not([aria-disabled="true"]), ' +
+                        'div[role="button"][aria-label="Comment"]:not([aria-disabled="true"])'
+                    );
+                    if (submitBtn) {
+                        const r = submitBtn.getBoundingClientRect();
+                        if (r.width > 12 && r.height > 12) {
+                            submitBtn.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                })()""",
+                timeout=20.0,
+            )
+            time.sleep(random.uniform(2.5, 4.0))
             self._snap()
             return True
         except Exception as exc:
@@ -567,11 +757,11 @@ class FacebookCdpBrowser:
             return False
         try:
             logger.info("[CDP] Đang mở trang cá nhân để gửi DM: %s", author_profile_url)
-            self._cdp("Page.navigate", {"url": author_profile_url})
-            time.sleep(random.uniform(4.0, 6.0))
+            self._cdp("Page.navigate", {"url": author_profile_url}, timeout=60.0)
+            self._wait_page_ready(timeout_sec=40.0)
 
-            current_url = str(self._eval("window.location.href") or "")
-            if "login" in current_url.lower() or "checkpoint" in current_url.lower():
+            current_url = str(self._eval("window.location.href", timeout=45.0) or "")
+            if "login" in current_url.lower() or "checkpoint" in current_url.lower() or self._is_logged_out_dom():
                 logger.error("[CDP] Bị chuyển hướng login/checkpoint khi gửi DM (%s).", current_url)
                 return False
 
