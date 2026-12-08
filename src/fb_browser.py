@@ -294,6 +294,7 @@ class FacebookBrowser:
         self.screenshot_min_interval_sec = max(0.0, float(screenshot_min_interval_sec))
         self._last_snap_at: float = 0.0
         self._pw = None
+        self._browser = None
         self.context: BrowserContext | None = None
         self.page: Page | None = None
 
@@ -315,39 +316,64 @@ class FacebookBrowser:
 
     def __enter__(self) -> "FacebookBrowser":
         self._pw = sync_playwright().start()
-        launch_kwargs: dict = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": self.headless,
-            "viewport": {"width": 1024, "height": 720} if self.headless else {"width": 1366, "height": 860},
-            "locale": "vi-VN",
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--mute-audio",
-                "--no-first-run",
-                "--renderer-process-limit=1",
-                "--js-flags=--max-old-space-size=160",
-                "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
-            ],
-        }
-        if self.proxy_server:
-            launch_kwargs["proxy"] = {"server": self.proxy_server}
+        chromium_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+            "--disable-accelerated-2d-canvas",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-ipc-flooding-protection",
+            "--disable-sync",
+            "--mute-audio",
+            "--no-first-run",
+            "--no-zygote",
+            "--renderer-process-limit=1",
+            "--js-flags=--max-old-space-size=128",
+            "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
+        ]
+        viewport = {"width": 960, "height": 640} if self.headless else {"width": 1366, "height": 860}
+        has_env_cookies = bool(os.getenv("FB_COOKIES_B64", "").strip() or os.getenv("FB_COOKIES_JSON", "").strip())
 
-        self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
+        # Khi chạy headless kèm FB_COOKIES env (Render/Docker), dùng ephemeral context nhẹ RAM hơn nhiều so với persistent profile
+        if self.headless and has_env_cookies:
+            launch_opts: dict = {"headless": True, "args": chromium_args}
+            if self.proxy_server:
+                launch_opts["proxy"] = {"server": self.proxy_server}
+            self._browser = self._pw.chromium.launch(**launch_opts)
+            self.context = self._browser.new_context(viewport=viewport, locale="vi-VN")
+        else:
+            launch_kwargs: dict = {
+                "user_data_dir": str(self.profile_dir),
+                "headless": self.headless,
+                "viewport": viewport,
+                "locale": "vi-VN",
+                "args": chromium_args,
+            }
+            if self.proxy_server:
+                launch_kwargs["proxy"] = {"server": self.proxy_server}
+            self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
+
         self._inject_cookies_from_env()
-        # Chặn tải ảnh/video/audio/font nặng khi chạy headless để tránh hết RAM 512MB trên Render Free
+        # Chặn tải ảnh/video/audio/font & telemetry nặng khi chạy headless để tránh hết RAM 512MB trên Render Free
         blocked_types = ("image", "media", "font") if self.headless else ("media", "font")
-        self.context.route(
-            "**/*",
-            lambda route: route.abort()
-            if route.request.resource_type in blocked_types
-            else route.continue_(),
-        )
+
+        def _route_filter(route) -> None:
+            req = route.request
+            if req.resource_type in blocked_types:
+                route.abort()
+                return
+            url_low = req.url.lower()
+            if "/ajax/bz" in url_low or "logging_client_events" in url_low:
+                route.abort()
+                return
+            route.continue_()
+
+        self.context.route("**/*", _route_filter)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(30000)
         self.page.set_default_navigation_timeout(60000)
@@ -425,9 +451,23 @@ class FacebookBrowser:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self.context:
-            self.context.close()
+            try:
+                self.context.close()
+            except Exception:
+                pass
+            self.context = None
+        if self._browser:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
         if self._pw:
-            self._pw.stop()
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
 
     def ensure_logged_in(self) -> bool:
         """Kiểm tra trạng thái đăng nhập Facebook (tăng timeout & thử lại cho server yếu như Render Free)."""
@@ -691,7 +731,7 @@ class FacebookBrowser:
                 continue
         return False
 
-    def _find_comment_box(self, timeout_ms: int = 5000) -> Locator | None:
+    def _find_comment_box(self, timeout_ms: int = 12000) -> Locator | None:
         """Tìm ô nhập bình luận chính của bài viết (ưu tiên tránh ô trả lời comment con)."""
         assert self.page is not None
         primary = self.page.locator(
@@ -713,27 +753,28 @@ class FacebookBrowser:
                 'div[role="button"][aria-label*="Leave a comment" i], '
                 'div[role="button"][aria-label*="Comment" i]'
             ).first
-            if comment_btn.is_visible(timeout=1500):
+            if comment_btn.is_visible(timeout=2000):
                 comment_btn.click()
-                human_sleep(1.0, 2.0)
+                human_sleep(1.5, 2.5)
             else:
-                self.page.mouse.wheel(0, 600)
-                human_sleep(1.0, 2.0)
+                self.page.mouse.wheel(0, 650)
+                human_sleep(1.5, 2.5)
         except Exception:
             pass
 
         try:
-            primary.wait_for(state="visible", timeout=3000)
+            primary.wait_for(state="visible", timeout=5000)
             return primary
         except PlaywrightTimeoutError:
             pass
 
         fallback = self.page.locator(
             'div[role="textbox"][aria-label*="bình luận" i], '
-            'div[role="textbox"][aria-label*="comment" i]'
+            'div[role="textbox"][aria-label*="comment" i], '
+            'div[role="textbox"][contenteditable="true"]:not([aria-label*="Tìm kiếm" i]):not([aria-label*="Search" i])'
         ).first
         try:
-            fallback.wait_for(state="visible", timeout=2000)
+            fallback.wait_for(state="visible", timeout=3500)
             return fallback
         except PlaywrightTimeoutError:
             return None
@@ -742,21 +783,37 @@ class FacebookBrowser:
         """Mở bài viết và gửi bình luận (tự bấm Tham gia group nếu chưa tham gia)."""
         assert self.page is not None
         try:
-            self.page.goto(post_url, wait_until="domcontentloaded")
-            human_sleep(2.5, 4.5)
+            logger.info("Đang mở bài viết để bình luận: %s", post_url)
+            self.page.goto(post_url, wait_until="domcontentloaded", timeout=60000)
+            human_sleep(3.5, 5.5)
             self._snap()
 
-            comment_box = self._find_comment_box(timeout_ms=5000)
+            current_url = (self.page.url or "").lower()
+            if "login" in current_url or "checkpoint" in current_url:
+                logger.error(
+                    "Facebook chuyển hướng sang trang đăng nhập/checkpoint khi mở bài (%s) -> cần cập nhật FB_COOKIES_B64.",
+                    self.page.url,
+                )
+                self._snap(force=True)
+                return False
+
+            comment_box = self._find_comment_box(timeout_ms=12000)
             if comment_box is None:
                 if self._try_join_group():
-                    comment_box = self._find_comment_box(timeout_ms=5000)
+                    comment_box = self._find_comment_box(timeout_ms=10000)
 
             if comment_box is None:
+                try:
+                    title = self.page.title()
+                except Exception:
+                    title = ""
                 logger.warning(
-                    "Không tìm thấy ô bình luận tại %s (có thể chưa được duyệt vào group hoặc bài viết khóa bình luận).",
+                    "Không tìm thấy ô bình luận tại %s (URL hiện tại: %s | title: %s — có thể chưa được duyệt vào group hoặc bài viết khóa bình luận).",
                     post_url,
+                    self.page.url,
+                    title[:80],
                 )
-                self._snap()
+                self._snap(force=True)
                 return False
 
             comment_box.scroll_into_view_if_needed()
@@ -772,6 +829,10 @@ class FacebookBrowser:
             return True
         except PlaywrightTimeoutError as exc:
             logger.warning("Timeout khi bình luận bài %s: %s", post_url, exc)
+            self._snap()
+            return False
+        except Exception as exc:
+            logger.warning("Lỗi khi bình luận bài %s: %s", post_url, exc)
             self._snap()
             return False
 

@@ -446,7 +446,7 @@
           <div class="card-header">
             <div>
               <h2>Log tiến trình trực tiếp</h2>
-              <span class="muted">Cập nhật mỗi 3.5s từ <code>data/bot.log</code> (tạm dừng khi ẩn tab)</span>
+              <span class="muted">Cập nhật mỗi 3.5s • Lưu bền vững trên PostgreSQL (không mất log khi server restart)</span>
             </div>
             <div class="controls">
               <label class="muted" style="display:flex;align-items:center;gap:6px;">
@@ -772,25 +772,28 @@
     }
 
     async function fetchStatus() {
-      const res = await fetch("/api/bot/status");
-      const data = await res.json();
-      const badge = document.getElementById("status-badge");
-      const text = document.getElementById("status-text");
-      const btnStart = document.getElementById("btn-start");
-      const btnStop = document.getElementById("btn-stop");
+      try {
+        const res = await fetch("/api/bot/status");
+        if (!res.ok) return;
+        const data = await res.json();
+        const badge = document.getElementById("status-badge");
+        const text = document.getElementById("status-text");
+        const btnStart = document.getElementById("btn-start");
+        const btnStop = document.getElementById("btn-stop");
 
-      botIsRunning = !!data.running;
-      if (data.running) {
-        badge.className = "badge running";
-        text.textContent = `Đang chạy (PID ${data.pid} • ${formatUptime(data.uptime_sec)})`;
-        btnStart.disabled = true;
-        btnStop.disabled = false;
-      } else {
-        badge.className = "badge stopped";
-        text.textContent = "Đã dừng";
-        btnStart.disabled = false;
-        btnStop.disabled = true;
-      }
+        botIsRunning = !!data.running;
+        if (data.running) {
+          badge.className = "badge running";
+          text.textContent = `Đang chạy (PID ${data.pid} • ${formatUptime(data.uptime_sec)})`;
+          btnStart.disabled = true;
+          btnStop.disabled = false;
+        } else {
+          badge.className = "badge stopped";
+          text.textContent = "Đã dừng";
+          btnStart.disabled = false;
+          btnStop.disabled = true;
+        }
+      } catch (_) {}
     }
 
     async function startBot() {
@@ -816,30 +819,40 @@
         .replace(/>/g, "&gt;");
     }
 
-    async function fetchLogs() {
-      const res = await fetch("/api/logs?tail=300");
-      const data = await res.json();
-      const box = document.getElementById("log-box");
-      if (!data.lines || data.lines.length === 0) {
-        box.innerHTML = '<span class="muted">Chưa có log nào. Nhấn "Chạy tool" để bắt đầu.</span>';
-        return;
-      }
-      box.innerHTML = data.lines.map(line => {
-        let cls = "log-line";
-        if (line.includes("[ERROR]") || line.includes("Traceback") || line.includes("Error")) cls += " err";
-        else if (line.includes("Phát hiện LEAD") || line.includes("Đã comment") || line.includes("Đã gửi DM")) cls += " lead";
-        else if (line.startsWith("===")) cls += " sys";
-        return `<div class="${cls}">${escapeHtml(line)}</div>`;
-      }).join("");
+    let lastLogLinesCount = 0;
 
-      if (document.getElementById("auto-scroll").checked) {
-        box.scrollTop = box.scrollHeight;
-      }
+    async function fetchLogs(forceEmpty = false) {
+      try {
+        const res = await fetch("/api/logs?tail=350");
+        if (!res.ok) return;
+        const data = await res.json();
+        const box = document.getElementById("log-box");
+        const lines = Array.isArray(data.lines) ? data.lines : [];
+        if (lines.length === 0) {
+          if (forceEmpty || lastLogLinesCount === 0) {
+            lastLogLinesCount = 0;
+            box.innerHTML = '<span class="muted">Chưa có log nào. Nhấn "Chạy tool" để bắt đầu.</span>';
+          }
+          return;
+        }
+        lastLogLinesCount = lines.length;
+        box.innerHTML = lines.map(line => {
+          let cls = "log-line";
+          if (line.includes("[ERROR]") || line.includes("Traceback") || line.includes("Error") || line.includes("vượt giới hạn RAM")) cls += " err";
+          else if (line.includes("Phát hiện LEAD") || line.includes("Đã comment") || line.includes("Đã gửi DM")) cls += " lead";
+          else if (line.startsWith("===") || line.includes("[WARNING]")) cls += " sys";
+          return `<div class="${cls}">${escapeHtml(line)}</div>`;
+        }).join("");
+
+        if (document.getElementById("auto-scroll").checked) {
+          box.scrollTop = box.scrollHeight;
+        }
+      } catch (_) {}
     }
 
     async function clearLogs() {
       await fetch("/api/logs/clear", { method: "POST" });
-      await fetchLogs();
+      await fetchLogs(true);
       showToast("Đã xóa log.");
     }
 

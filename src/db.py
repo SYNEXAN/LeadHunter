@@ -198,6 +198,15 @@ class LeadDatabase:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_logs (
+                    id SERIAL PRIMARY KEY,
+                    line TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
             conn.execute(
                 "ALTER TABLE posts ADD COLUMN IF NOT EXISTS complexity_score INTEGER NOT NULL DEFAULT 3"
@@ -940,3 +949,46 @@ class LeadDatabase:
             return
         with self._connect() as conn:
             conn.execute("DELETE FROM sessions WHERE token = %s", (token,))
+
+    # ---------- Lưu trữ log tiến trình bền vững (chống mất log khi Render restart/OOM) ----------
+
+    def append_bot_logs(self, lines: list[str], max_rows: int = 1500) -> None:
+        """Ghi hàng loạt dòng log tiến trình vào PostgreSQL và giữ tối đa `max_rows` dòng gần nhất."""
+        cleaned = [str(ln).rstrip("\r\n") for ln in lines if str(ln).strip()]
+        if not cleaned:
+            return
+        now_iso = datetime.utcnow().isoformat()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO bot_logs (line, created_at) VALUES (%s, %s)",
+                    [(ln, now_iso) for ln in cleaned],
+                )
+            conn.execute(
+                """
+                DELETE FROM bot_logs
+                WHERE id <= (SELECT COALESCE(MAX(id), 0) - %s FROM bot_logs)
+                """,
+                (max(200, int(max_rows)),),
+            )
+
+    def get_recent_bot_logs(self, limit: int = 300) -> list[str]:
+        """Lấy `limit` dòng log gần nhất từ PostgreSQL theo đúng thứ tự thời gian."""
+        lim = min(max(int(limit), 10), 2000)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT line
+                FROM (
+                    SELECT id, line FROM bot_logs ORDER BY id DESC LIMIT %s
+                ) sub
+                ORDER BY id ASC
+                """,
+                (lim,),
+            ).fetchall()
+        return [str(r["line"]) for r in rows]
+
+    def clear_bot_logs(self) -> None:
+        """Xóa toàn bộ log tiến trình đã lưu trong PostgreSQL."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM bot_logs")

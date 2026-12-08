@@ -1,6 +1,7 @@
 """Điểm khởi chạy chính của Facebook Lead Bot (chạy 24/7 hoặc chế độ --login)."""
 
 import argparse
+import gc
 import json
 import logging
 import random
@@ -465,7 +466,8 @@ def run_single_cycle(agent: GeminiLeadAgent | None = None) -> bool:
             logger.info("Không có tác vụ comment/DM/đăng bài trong chu kỳ này -> bỏ qua mở Chromium (tiết kiệm tối đa RAM/CPU).")
             return True
 
-        logger.info("Cần tương tác (publish=%s, dm=%d, comment=%s, messenger=%s) -> mở Chromium...", has_publish, len(dm_candidates), has_pending_leads, has_active_messenger)
+        logger.info("Cần tương tác (publish=%s, comment=%s, dm=%d, messenger=%s) -> dọn RAM và mở Chromium...", has_publish, has_pending_leads, len(dm_candidates), has_active_messenger)
+        gc.collect()
         with FacebookBrowser(
             profile_dir=settings.browser_profile_dir,
             headless=settings.headless,
@@ -473,20 +475,19 @@ def run_single_cycle(agent: GeminiLeadAgent | None = None) -> bool:
             enable_screenshot=settings.enable_screenshot,
             screenshot_min_interval_sec=settings.screenshot_min_interval_sec,
         ) as fb:
-            if not fb.ensure_logged_in():
-                logger.error("Chưa đăng nhập Facebook! Hãy chạy `python -m src.main --login` hoặc cập nhật FB_COOKIES_B64.")
-                return False
+            # Đã xác thực cookie thành công qua HTTP scraper -> bỏ qua tải trang /settings để tiết kiệm ~100MB RAM trên Render Free
+            if has_pending_leads:
+                _comment_top_pending_lead(fb, db, settings, new_leads_count)
             if has_publish:
                 process_publish_queue(fb, db)
             if dm_candidates:
                 _send_dm_candidates(fb, db, settings, dm_candidates)
-            if has_pending_leads:
-                _comment_top_pending_lead(fb, db, settings, new_leads_count)
             if has_active_messenger:
                 _check_messenger_replies(fb, db, agent)
             export_commented_posts_report(db, settings.report_path)
             logger.info("Đã cập nhật báo cáo: %s", settings.report_path)
 
+        gc.collect()
         logger.info("Đã hoàn tất chu kỳ và đóng trình duyệt để giải phóng tài nguyên.")
         return True
 

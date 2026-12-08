@@ -71,14 +71,131 @@ def _invalidate_session_cache(token: str) -> None:
 
 
 class BotProcessManager:
-    """Quản lý vòng đời tiến trình chạy ngầm của `python -u -m src.main`."""
+    """Quản lý vòng đời tiến trình chạy ngầm của `python -u -m src.main` và lưu log bền vững vào DB."""
 
     def __init__(self, log_path: Path) -> None:
         self.log_path = log_path
         self._lock = threading.Lock()
+        self._file_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
-        self._log_handle = None
         self._started_at: float | None = None
+        self._stopped_manually: bool = False
+        self._db_hydrated: bool = False
+
+    def _persist_db_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        try:
+            _get_db().append_bot_logs(lines)
+        except Exception:
+            pass
+
+    def _write_local_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._file_lock:
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    for ln in lines:
+                        f.write(ln + "\n")
+            except OSError:
+                pass
+
+    def _emit_system_line(self, line: str) -> None:
+        self._write_local_lines([line])
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        self._persist_db_lines([line])
+
+    def hydrate_logs_on_boot(self) -> None:
+        """Khôi phục log cũ từ PostgreSQL nếu container vừa khởi động lại (ephemeral disk bị xóa)."""
+        if self._db_hydrated:
+            return
+        self._db_hydrated = True
+        has_local = self.log_path.exists() and self.log_path.stat().st_size > 0
+        if has_local:
+            return
+        try:
+            prev_lines = _get_db().get_recent_bot_logs(limit=400)
+        except Exception:
+            return
+        if not prev_lines:
+            return
+        notice = (
+            f"=== Server vừa khởi động lại lúc {time.strftime('%Y-%m-%d %H:%M:%S')} "
+            "(nếu bot đang chạy trước đó bị tắt đột ngột, có thể Render đã restart do vượt RAM 512MB) ==="
+        )
+        prev_lines.append(notice)
+        self._write_local_lines(prev_lines)
+        self._persist_db_lines([notice])
+
+    def _stream_process_output(self, proc: subprocess.Popen) -> None:
+        """Đọc stdout/stderr của bot theo từng dòng -> ghi file, stdout container và lưu bền vững vào DB."""
+        pending_db: list[str] = []
+        last_flush = time.monotonic()
+
+        def _flush_db() -> None:
+            nonlocal last_flush
+            if not pending_db:
+                return
+            batch = list(pending_db)
+            pending_db.clear()
+            last_flush = time.monotonic()
+            self._persist_db_lines(batch)
+
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    self._write_local_lines([line])
+                    try:
+                        print(f"[bot] {line}", flush=True)
+                    except Exception:
+                        pass
+                    pending_db.append(line)
+                    urgent = (
+                        "[ERROR]" in line
+                        or "[WARNING]" in line
+                        or "mở Chromium" in line
+                        or "Đã comment" in line
+                        or "Đã gửi DM" in line
+                        or "Hoàn tất" in line
+                        or "Traceback" in line
+                    )
+                    if urgent or len(pending_db) >= 8 or (time.monotonic() - last_flush) >= 1.2:
+                        _flush_db()
+        except Exception:
+            pass
+        finally:
+            _flush_db()
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            rc = proc.wait()
+            with self._lock:
+                manual = self._stopped_manually
+                if self._proc is proc:
+                    self._proc = None
+                    self._started_at = None
+                    self._stopped_manually = False
+
+            if not manual:
+                now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+                if rc in (-9, 137):
+                    msg = (
+                        f"=== Tiến trình bot bị hệ thống tắt đột ngột lúc {now_str} "
+                        f"(exit code {rc} — có thể vượt giới hạn RAM 512MB) ==="
+                    )
+                else:
+                    msg = f"=== Tiến trình bot đã kết thúc lúc {now_str} (exit code {rc}) ==="
+                self._emit_system_line(msg)
 
     def is_running(self) -> bool:
         with self._lock:
@@ -88,59 +205,41 @@ class BotProcessManager:
         if self._proc is None:
             return False
         if self._proc.poll() is not None:
-            self._cleanup_unlocked()
             return False
         return True
 
-    def _cleanup_unlocked(self) -> None:
-        if self._log_handle is not None:
-            try:
-                rc = self._proc.poll() if self._proc is not None else None
-                if rc is not None:
-                    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-                    if rc in (-9, 137):
-                        self._log_handle.write(
-                            f"\n=== Tiến trình bot bị hệ thống tắt đột ngột lúc {now_str} (exit code {rc} — có thể vượt giới hạn RAM 512MB) ===\n"
-                        )
-                    else:
-                        self._log_handle.write(
-                            f"\n=== Tiến trình bot đã kết thúc lúc {now_str} (exit code {rc}) ===\n"
-                        )
-                    self._log_handle.flush()
-                self._log_handle.close()
-            except OSError:
-                pass
-            self._log_handle = None
-        self._proc = None
-        self._started_at = None
-
     def status(self) -> dict:
         with self._lock:
-            running = self._is_running_unlocked()
-            return {
-                "running": running,
-                "pid": self._proc.pid if running and self._proc else None,
-                "uptime_sec": int(time.time() - self._started_at) if running and self._started_at else 0,
-            }
+            return self.status_unlocked()
 
     def _start_cmd(self, extra_args: list[str] | None = None, banner: str = "Khởi chạy bot", ok_msg: str = "Đã khởi chạy bot.") -> dict:
         with self._lock:
             if self._is_running_unlocked():
                 return {"ok": False, "message": "Bot đang chạy rồi.", "status": self.status_unlocked()}
 
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log_handle = open(self.log_path, "a", encoding="utf-8", buffering=1)
-            self._log_handle.write(f"\n=== {banner} lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+            self._stopped_manually = False
+            self._emit_system_line(f"=== {banner} lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
 
             cmd = [sys.executable, "-u", "-m", "src.main", *(extra_args or [])]
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(PROJECT_ROOT),
-                stdout=self._log_handle,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
                 start_new_session=True,
             )
+            self._proc = proc
             self._started_at = time.time()
+            threading.Thread(
+                target=self._stream_process_output,
+                args=(proc,),
+                name="bot-log-streamer",
+                daemon=True,
+            ).start()
             return {"ok": True, "message": ok_msg, "status": self.status_unlocked()}
 
     def start(self) -> dict:
@@ -166,31 +265,46 @@ class BotProcessManager:
             if not self._is_running_unlocked() or self._proc is None:
                 return {"ok": False, "message": "Bot hiện không chạy.", "status": self.status_unlocked()}
 
-            pid = self._proc.pid
+            self._stopped_manually = True
+            proc = self._proc
+            pid = proc.pid
             try:
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
-                self._proc.wait(timeout=8)
+                proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
-                self._proc.wait(timeout=3)
+                proc.wait(timeout=3)
             except ProcessLookupError:
                 pass
 
-            if self._log_handle is not None:
-                self._log_handle.write(f"=== Đã dừng bot lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
-            self._cleanup_unlocked()
-            return {"ok": True, "message": "Đã dừng bot.", "status": self.status_unlocked()}
+            self._proc = None
+            self._started_at = None
+
+        self._emit_system_line(f"=== Đã dừng bot lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+        return {"ok": True, "message": "Đã dừng bot.", "status": self.status()}
 
     def read_logs(self, tail: int = 250) -> list[str]:
-        if not self.log_path.exists():
+        self.hydrate_logs_on_boot()
+        if self.log_path.exists():
+            with self._file_lock:
+                with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = [line.rstrip("\r\n") for line in deque(f, maxlen=tail)]
+            if lines:
+                return lines
+        try:
+            return _get_db().get_recent_bot_logs(limit=tail)
+        except Exception:
             return []
-        with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
-            return [line.rstrip("\r\n") for line in deque(f, maxlen=tail)]
 
     def clear_logs(self) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.log_path, "w", encoding="utf-8") as f:
-            f.write("")
+        with self._file_lock:
+            with open(self.log_path, "w", encoding="utf-8") as f:
+                f.write("")
+        try:
+            _get_db().clear_bot_logs()
+        except Exception:
+            pass
 
 
 BOT_MANAGER = BotProcessManager(LOG_FILE)
@@ -1142,6 +1256,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080, help="Cổng HTTP (mặc định: 8080)")
     args = parser.parse_args()
 
+    BOT_MANAGER.hydrate_logs_on_boot()
     server = ThreadingHTTPServer((args.host, args.port), BotRequestHandler)
     print(f"Facebook Lead Bot Web UI đang chạy tại: http://{args.host}:{args.port}")
 
