@@ -11,6 +11,7 @@ from src.ai_agent import GeminiLeadAgent, LeadAnalysis
 from src.config import Settings, load_settings
 from src.db import LeadDatabase, get_database
 from src.fb_browser import FacebookBrowser, ScrapedPost, estimate_post_age_minutes, human_sleep
+from src.fb_cdp import FacebookCdpBrowser
 from src.fb_http import FacebookHttpScraper
 from src.report import export_commented_posts_report
 
@@ -466,27 +467,57 @@ def run_single_cycle(agent: GeminiLeadAgent | None = None) -> bool:
             logger.info("Không có tác vụ comment/DM/đăng bài trong chu kỳ này -> bỏ qua mở Chromium (tiết kiệm tối đa RAM/CPU).")
             return True
 
-        logger.info("Cần tương tác (publish=%s, comment=%s, dm=%d, messenger=%s) -> dọn RAM và mở Chromium...", has_publish, has_pending_leads, len(dm_candidates), has_active_messenger)
-        gc.collect()
-        with FacebookBrowser(
-            profile_dir=settings.browser_profile_dir,
-            headless=settings.headless,
-            proxy_server=settings.proxy_server,
-            enable_screenshot=settings.enable_screenshot,
-            screenshot_min_interval_sec=settings.screenshot_min_interval_sec,
-        ) as fb:
-            # Đã xác thực cookie thành công qua HTTP scraper -> bỏ qua tải trang /settings để tiết kiệm ~100MB RAM trên Render Free
-            if has_pending_leads:
-                _comment_top_pending_lead(fb, db, settings, new_leads_count)
-            if has_publish:
-                process_publish_queue(fb, db)
-            if dm_candidates:
-                _send_dm_candidates(fb, db, settings, dm_candidates)
-            if has_active_messenger:
-                _check_messenger_replies(fb, db, agent)
-            export_commented_posts_report(db, settings.report_path)
-            logger.info("Đã cập nhật báo cáo: %s", settings.report_path)
+        # Ưu tiên dùng CDP trực tiếp siêu nhẹ (bỏ Playwright Node.js driver ~126MB RAM) cho comment & DM trên Render/headless
+        used_cdp = False
+        if settings.headless and (has_pending_leads or dm_candidates) and FacebookCdpBrowser.is_available():
+            logger.info(
+                "Cần tương tác (comment=%s, dm=%d) -> dọn RAM và mở Chromium CDP siêu nhẹ (không dùng Node.js driver)...",
+                has_pending_leads,
+                len(dm_candidates),
+            )
+            gc.collect()
+            try:
+                with FacebookCdpBrowser(
+                    proxy_server=settings.proxy_server,
+                    enable_screenshot=settings.enable_screenshot,
+                ) as cdp_fb:
+                    if has_pending_leads:
+                        _comment_top_pending_lead(cdp_fb, db, settings, new_leads_count)
+                    if dm_candidates:
+                        _send_dm_candidates(cdp_fb, db, settings, dm_candidates)
+                used_cdp = True
+                gc.collect()
+            except Exception as exc:
+                logger.warning("Chromium CDP gặp lỗi (%s), chuyển sang Playwright...", exc)
 
+        remaining_need_pw = has_publish or has_active_messenger or (not used_cdp and (has_pending_leads or bool(dm_candidates)))
+        if remaining_need_pw:
+            logger.info(
+                "Cần Playwright (publish=%s, comment=%s, dm=%d, messenger=%s) -> dọn RAM và mở Chromium...",
+                has_publish,
+                (not used_cdp and has_pending_leads),
+                (0 if used_cdp else len(dm_candidates)),
+                has_active_messenger,
+            )
+            gc.collect()
+            with FacebookBrowser(
+                profile_dir=settings.browser_profile_dir,
+                headless=settings.headless,
+                proxy_server=settings.proxy_server,
+                enable_screenshot=settings.enable_screenshot,
+                screenshot_min_interval_sec=settings.screenshot_min_interval_sec,
+            ) as fb:
+                if not used_cdp and has_pending_leads:
+                    _comment_top_pending_lead(fb, db, settings, new_leads_count)
+                if has_publish:
+                    process_publish_queue(fb, db)
+                if not used_cdp and dm_candidates:
+                    _send_dm_candidates(fb, db, settings, dm_candidates)
+                if has_active_messenger:
+                    _check_messenger_replies(fb, db, agent)
+
+        export_commented_posts_report(db, settings.report_path)
+        logger.info("Đã cập nhật báo cáo: %s", settings.report_path)
         gc.collect()
         logger.info("Đã hoàn tất chu kỳ và đóng trình duyệt để giải phóng tài nguyên.")
         return True
